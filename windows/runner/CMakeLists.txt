@@ -12,6 +12,7 @@ add_executable(${UI_BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
   "reminder_window.cpp"
+  "speech.cpp"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -34,7 +35,7 @@ foreach(target ${BINARY_NAME} ${UI_BINARY_NAME})
 endforeach()
 
 target_compile_definitions(${UI_BINARY_NAME} PRIVATE SHIKE_UI)
-target_link_libraries(${UI_BINARY_NAME} PRIVATE flutter flutter_wrapper_app "dwmapi.lib")
+target_link_libraries(${UI_BINARY_NAME} PRIVATE flutter flutter_wrapper_app "dwmapi.lib" "winmm.lib")
 target_include_directories(${UI_BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 add_dependencies(${UI_BINARY_NAME} flutter_assemble)
 add_dependencies(${BINARY_NAME} ${UI_BINARY_NAME})

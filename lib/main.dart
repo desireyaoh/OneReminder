@@ -4,13 +4,17 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'agenda.dart';
+import 'ai_settings.dart';
 import 'art.dart';
 import 'editor.dart';
 import 'list_view.dart';
 import 'notes.dart';
 import 'preferences.dart';
+import 'recognition.dart';
 import 'reminders.dart';
 import 'sidebar.dart';
+import 'smart_input.dart';
+import 'speech.dart';
 
 void main() => runApp(ShikeApp(store: NoteStore()));
 
@@ -62,8 +66,15 @@ void reminderMain() {
 }
 
 class ShikeApp extends StatefulWidget {
-  const ShikeApp({super.key, required this.store});
+  const ShikeApp({
+    super.key,
+    required this.store,
+    this.recognizer,
+    this.speech,
+  });
   final NoteStore store;
+  final ReminderRecognizer? recognizer;
+  final SpeechInput? speech;
 
   @override
   State<ShikeApp> createState() => _ShikeAppState();
@@ -92,7 +103,14 @@ class _ShikeAppState extends State<ShikeApp> {
   @override
   Widget build(BuildContext context) => _AppShell(
     appearance: _appearance,
-    home: _Home(widget.store, _initialBook, _initialError, _setAppearance),
+    home: _Home(
+      widget.store,
+      _initialBook,
+      _initialError,
+      _setAppearance,
+      recognizer: widget.recognizer,
+      speech: widget.speech,
+    ),
   );
 }
 
@@ -196,12 +214,16 @@ class _Home extends StatefulWidget {
     this.store,
     this.initialBook,
     this.initialError,
-    this.onAppearance,
-  );
+    this.onAppearance, {
+    this.recognizer,
+    this.speech,
+  });
   final NoteBook? initialBook;
   final Object? initialError;
   final ValueChanged<Appearance> onAppearance;
   final NoteStore store;
+  final ReminderRecognizer? recognizer;
+  final SpeechInput? speech;
 
   @override
   State<_Home> createState() => _HomeState();
@@ -209,7 +231,12 @@ class _Home extends StatefulWidget {
 
 class _HomeState extends State<_Home> {
   final _search = TextEditingController();
-  final _quick = TextEditingController();
+  final _quick = SmartDraft();
+  final _input = GlobalKey<SmartInputState>();
+  late final _recognizer = widget.recognizer ?? ReminderRecognizer();
+  late final _speech = widget.speech ?? SpeechInput();
+  AiSettings? _ai;
+  late final Future<void> _aiReady;
   final _searchFocus = FocusNode();
   final _workspace = FocusNode(skipTraversal: true);
   final _list = ScrollController();
@@ -233,9 +260,33 @@ class _HomeState extends State<_Home> {
     _readError = widget.initialError;
     if (_readError == null) _load(initial: widget.initialBook);
     desktop.setMethodCallHandler(_handleDesktop);
+    _aiReady = _readAiSettings();
     _timer = Timer.periodic(const Duration(minutes: 1), (_) {
       setState(() => _now = DateTime.now());
     });
+  }
+
+  Future<void> _readAiSettings() async {
+    try {
+      final raw = await desktop.invokeMethod<String>('readAiSettings');
+      final settings = AiSettings.decode(raw);
+      if (mounted) setState(() => _ai = settings);
+    } on Exception {
+      if (!mounted) return;
+      setState(() => _ai = AiSettings.empty);
+      _message('无法读取 AI 配置，已切换为普通待办。请检查设置。');
+    }
+  }
+
+  Future<void> _configureAi() async {
+    await _aiReady;
+    if (!mounted) return;
+    _input.currentState?.cancelWork();
+    final settings = await _trackEditor(showAiPreferences(context, _ai!));
+    if (settings == null || !mounted) return;
+    _quick.resetConversation();
+    _quick.localOnly = false;
+    setState(() => _ai = settings);
   }
 
   Future<Object?> _handleDesktop(MethodCall call) async {
@@ -361,7 +412,9 @@ class _HomeState extends State<_Home> {
   }
 
   Future<bool> _confirmClose({required bool quit}) async {
-    if (_editors > 0 || _quick.text.trim().isNotEmpty) {
+    final busy = _input.currentState?.busy == true;
+    if (_editors > 0 || busy || _quick.hasDraft) {
+      _input.currentState?.cancelWork();
       final discard = await _confirm(
         '放弃未保存的内容？',
         quit
@@ -392,7 +445,7 @@ class _HomeState extends State<_Home> {
     _fallback?.cancel();
     desktop.setMethodCallHandler(null);
     _search.dispose();
-    _quick.dispose();
+    _quick.text.dispose();
     _searchFocus.dispose();
     _workspace.dispose();
     _list.dispose();
@@ -457,6 +510,7 @@ class _HomeState extends State<_Home> {
   }
 
   void _select(Section view, [String? category]) {
+    _input.currentState?.cancelWork();
     _workspace.requestFocus();
     setState(() {
       _section = view;
@@ -467,6 +521,7 @@ class _HomeState extends State<_Home> {
   }
 
   void _searchFor(String query) {
+    if (query.trim().isNotEmpty) _input.currentState?.cancelWork();
     setState(() {});
     _jump();
   }
@@ -479,31 +534,46 @@ class _HomeState extends State<_Home> {
     );
   }
 
-  void _quickAdd(String value) {
-    final title = value.trim();
-    if (title.isEmpty) return;
+  bool _quickAdd(Recognition result) {
+    if (_readError != null || result.title.trim().isEmpty) return false;
     final now = DateTime.now();
+    final time = result.reminder;
+    if (time != null && !time.isAfter(now)) {
+      _message('提醒时间已经过去，请重新输入。');
+      return false;
+    }
     final item = Note(
       id: now.microsecondsSinceEpoch.toString(),
-      title: title,
+      title: result.title.trim(),
+      body: result.body,
+      reminder: time,
+      repeat: result.repeat,
       createdAt: now,
       categoryId: _category,
     );
     if (_commit(_book.copyWith(notes: [item, ..._book.notes]))) {
-      _quick.clear();
+      final repeat = switch (item.repeat) {
+        RepeatRule.once => '',
+        RepeatRule.daily => ' · 每天',
+        RepeatRule.weekly => ' · 每周',
+      };
+      final schedule = time == null ? '' : '  ${timeLabel(time, now)}$repeat';
       _message(
-        '已添加「${_short(title)}」',
+        '已添加「${_short(item.title)}」$schedule',
         undo: () {
           if (identical(item, _lookup(item.id))) _remove(item);
         },
       );
+      return true;
     }
+    return false;
   }
 
   String _short(String title) =>
       title.characters.length > 18 ? '${title.characters.take(18)}…' : title;
 
   Future<void> _edit([Note? old]) async {
+    _input.currentState?.cancelWork();
     final now = DateTime.now();
     final suggested = (_view == Section.upcoming || _view == Section.today)
         ? now.add(const Duration(minutes: 10))
@@ -587,6 +657,7 @@ class _HomeState extends State<_Home> {
   }
 
   Future<void> _editCategory(NoteCategory? category) async {
+    _input.currentState?.cancelWork();
     final item = await _trackEditor(
       showCategoryEditor(context, _book.categories, category: category),
     );
@@ -625,6 +696,7 @@ class _HomeState extends State<_Home> {
   }
 
   Future<void> _settings() async {
+    _input.currentState?.cancelWork();
     bool ready = false;
     try {
       ready = await desktop.invokeMethod<bool>('trayReady') ?? false;
@@ -645,6 +717,7 @@ class _HomeState extends State<_Home> {
         path: widget.store.file.path,
         trayReady: ready,
         version: version,
+        onConfigureAi: _configureAi,
         onExit: () => desktop.invokeMethod<void>('exit'),
       ),
     );
@@ -766,9 +839,22 @@ class _HomeState extends State<_Home> {
                           ),
                         ),
                       SizedBox(height: small ? 14 : 22),
-                      if (_view == Section.all || _view == Section.category)
-                        _quickField()
-                      else
+                      if (_view == Section.all ||
+                          _view == Section.category) ...[
+                        if (_ai == null)
+                          const SizedBox(height: 56)
+                        else
+                          SmartInput(
+                            key: _input,
+                            draft: _quick,
+                            settings: _ai!,
+                            recognizer: _recognizer,
+                            speech: _speech,
+                            configure: _configureAi,
+                            save: _quickAdd,
+                            message: _message,
+                          ),
+                      ] else
                         Text(
                           switch (_view) {
                             Section.search => '共找到 ${items.length} 项，包含已完成事项',
@@ -811,38 +897,6 @@ class _HomeState extends State<_Home> {
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _quickField() {
-    OutlineInputBorder border(Color color) => OutlineInputBorder(
-      borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide(color: color),
-    );
-    return TextField(
-      controller: _quick,
-      onSubmitted: _quickAdd,
-      style: TextStyle(fontSize: 15, color: context.ink),
-      decoration: InputDecoration(
-        hintText: '快速添加事项，按 Enter 保存',
-        hintStyle: TextStyle(fontSize: 14, color: context.muted),
-        prefixIcon: Icon(Icons.add_rounded, size: 22, color: context.blue),
-        suffixIcon: IconButton(
-          tooltip: '添加到清单',
-          onPressed: () => _quickAdd(_quick.text),
-          icon: Icon(
-            Icons.keyboard_return_rounded,
-            size: 19,
-            color: context.muted,
-          ),
-        ),
-        enabledBorder: border(context.line),
-        focusedBorder: border(context.blue),
-        filled: true,
-        fillColor: context.field,
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(vertical: 16),
       ),
     );
   }

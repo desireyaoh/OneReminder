@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "reminder_window.h"
+#include "speech.h"
 #include "win32_window.h"
 
 // The tray host may start this process just to handle a reminder.
@@ -36,6 +37,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<>> desktop_channel_;
   std::unique_ptr<shike::ReminderWindow> reminders_;
+  std::unique_ptr<shike::Speech> speech_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

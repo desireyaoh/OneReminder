@@ -1,8 +1,9 @@
-# ONE提醒
+# ONE提醒 1.2.1 · AI 语音提醒
 
 ONE提醒是一款适用于 **Windows x64** 的桌面待办应用。事项和设置保存在本机。关掉主窗口后，应用可以留在系统托盘里继续提醒你。
 
-- **快速记录**　输入标题，按 `Enter` 保存。之后可以补充备注、选择分类或置顶事项。
+- **智能提醒**　说出「明天下午三点提醒我开会」，Gemini 会直接从录音提取事项和时间，缺少信息时继续追问。打字也可以单独启用 AI。
+- **快速记录**　普通模式下输入标题，按 `Enter` 保存。之后可以补充备注、选择分类或置顶事项。
 - **安排提醒**　可设单次、每天或每周提醒。临时走不开，可以把这一次提醒往后推。
 - **查看日程**　从「今天」开始安排当天的事，用「即将到期」查看未来 7 天的提醒。
 - **查找记录**　按标题、备注或分类搜索，也能找到已完成的事项。
@@ -11,13 +12,31 @@ ONE提醒是一款适用于 **Windows x64** 的桌面待办应用。事项和设
 
 ### 安装与升级
 
-1. 找到 Windows x64 压缩包，例如 `ONE提醒-1.1.1-windows-x64.zip`，右键单击并选择「全部解压缩」。
+1. 找到 Windows x64 压缩包，例如 `ONE提醒-1.2.1-windows-x64.zip`，右键单击并选择「全部解压缩」。
 2. 打开解压后的文件夹，双击 `shike.exe` 启动，无需运行安装程序。
 3. 如果想从桌面启动，请为 `shike.exe` 创建快捷方式。保留同目录的 `shike_ui.exe`、DLL 文件和 `data` 文件夹。
 
 升级时，先右键单击任务栏通知区域里的「ONE提醒」图标，选择「退出」，再解压并启动新版。只关闭主窗口，旧版仍可能在后台运行。同一个 Windows 账户下，新版会沿用已有事项和设置。
 
-### 设置第一个提醒
+### AI 智能提醒
+
+1. 打开「全部事项」或某个分类，点击快速添加栏左侧的「AI」。也可从「设置」进入「配置 AI 服务」。
+2. 填写中转服务地址、文字模型、语音模型和 API Key。两个模型共用同一个服务和密钥。打字使用兼容 OpenAI Chat Completions 的模型，语音默认使用 `DM Gemini-3.6-flash`。请填写中转提供的完整模型名称。升级后已有文字配置和密钥会继续生效。
+3. 地址请带协议，例如 `https://example.com`，应用会补上 `/v1`。若填 `https://example.com/relay/v1`，文字使用 `/relay/v1/chat/completions`，语音使用 `/relay/v1beta/models/模型名:streamGenerateContent`。语音需要中转支持 Gemini 原生接口和音频输入。
+4. 打开「打字时默认启用 AI」并保存。按钮亮起后输入「明天下午三点提醒我开会，记得带电脑」并按 `Enter`。应用会按电脑本地时间创建一条提醒，沿用当前分类。核对底部的事项和时间，如有误可点「撤销」。
+5. 如果只说「明天提醒我开会」，在追问出现后补充「下午三点」即可。支持语音和打字回答。点「返回原文」可以重新编辑。说「帮我记一下买牛奶」会保存为普通待办。
+
+每次输入一件事。可用「半小时后提醒我取快递」「每天早上八点提醒我吃药」「每周五 18:00 提醒我写周报」。暂不支持批量、每月或工作日重复，也不能通过 AI 修改或删除已有事项。
+
+普通打字添加待办仅使用本机。使用 AI 时会发送本次输入、当次对话的前文和当前时间。请选用可信的 HTTPS 服务，远程 HTTP 会明文传输密钥、音频和事项内容。已保存的提醒离线也会生效。
+
+### 使用麦克风
+
+麦克风始终使用 Gemini，关闭打字 AI 也不影响语音。无需下载本地语音模型。首次录音前会说明接收方。即使使用本机中转，音频仍可能被转发给上游。确认后开始录音，说完点「结束录音」，或等 30 秒自动提交。点击右侧叉号取消录音可阻止上传。已经发送的音频无法撤回。
+
+应用仅在内存中处理音频。识别失败时可点「重试」重发本次录音，或点击叉号放弃。失败时不会自动保存普通待办。若麦克风无法启动，请检查 Windows 默认输入设备及桌面应用的麦克风权限。
+
+### 手动设置提醒
 
 1. 点击右上角「新建事项」或按 `Ctrl + N`，输入标题，例如「提交周报」。
 2. 打开「提醒」，选择下次提交的日期。点击时间框，用滚轮或鼠标点选小时和分钟，也可以直接输入。再把「单次」改为「每周」。
@@ -27,7 +46,7 @@ ONE提醒是一款适用于 **Windows x64** 的桌面待办应用。事项和设
 
 ### 整理和查找事项
 
-- 在「全部事项」或某个分类的快速添加栏里写下标题，按 `Enter` 保存。在分类里添加的事项会自动归入该分类。
+- 在「全部事项」或某个分类的快速添加栏里使用普通模式，写下标题，按 `Enter` 保存。在分类里添加的事项会自动归入该分类。
 - 点击事项可修改内容，点击左侧圆圈可标记完成。点错时可点击「撤销」，也可以在「已完成」中恢复单次事项。
 - 点击「我的分类」旁的加号新建分类。删除分类会保留其中的事项。
 - 点击列表右上方的排序菜单，可按提醒时间、创建时间或事项名称排列待办。置顶的待办优先显示。
@@ -55,7 +74,7 @@ ONE提醒是一款适用于 **Windows x64** 的桌面待办应用。事项和设
 
 ### 备份与迁移
 
-事项、分类和设置保存在 `%LOCALAPPDATA%\Shike\notes.json`。在「设置」中可以查看并复制实际文件路径。保存时，应用会将上一份有效数据保留为 `notes.json.bak`。
+事项、分类和常规设置保存在 `%LOCALAPPDATA%\Shike\notes.json`。在「设置」中可以查看并复制实际文件路径。保存时，应用会将上一份有效数据保留为 `notes.json.bak`。AI 服务配置保存在本机当前用户的 Windows 凭据管理器中，不随清单迁移。换电脑后需要重新配置，点「清除配置」并确认即可删除本机凭据。
 
 1. 从托盘退出应用，按 `Win + R`，输入 `%LOCALAPPDATA%\Shike` 并按回车。
 2. 将整个 `Shike` 文件夹复制到备份位置。
@@ -69,6 +88,8 @@ ONE提醒是一款适用于 **Windows x64** 的桌面待办应用。事项和设
 ### 本地开发
 
 验证环境为 Flutter 3.50.4、Dart 3.14.4 和 Visual Studio 的 Windows C++ 桌面工具链。
+
+录音使用 Windows 自带的 WinMM。构建和运行均无需下载本地推理库或语音模型。
 
 调试前先从托盘退出已运行的版本，避免单实例机制唤起旧窗口。在项目根目录运行以下命令。
 
@@ -99,11 +120,15 @@ cl /std:c++17 /utf-8 /EHsc /Fo:build\ /Fe:build\reminder_schedule_test.exe test\
 .\build\reminder_schedule_test.exe
 cl /std:c++17 /utf-8 /EHsc /Fo:build\ /Fe:build\alarm_codec_test.exe test\alarm_codec_test.cpp
 .\build\alarm_codec_test.exe
+cl /std:c++17 /utf-8 /EHsc /Iwindows\flutter\ephemeral\cpp_client_wrapper\include /Fo:build\ /Fe:build\ai_credentials_test.exe test\ai_credentials_test.cpp
+.\build\ai_credentials_test.exe
 ```
 
 ### 代码结构
 
 - `lib/main.dart` 负责应用入口、窗口内交互和持久化操作。
+- `lib/smart_input.dart` 管理输入、录音状态和追问。`lib/recognition.dart` 调用中转服务并校验识别结果。`lib/ai_settings.dart` 和 `windows/runner/ai_credentials.h` 管理独立的服务配置。
+- `windows/runner/speech.cpp` 通过 WinMM 录制单声道 PCM，`lib/speech.dart` 检查音量并封装 WAV，`lib/gemini_audio.dart` 发送录音并解析 Gemini 的响应。
 - `lib/notes.dart`、`lib/agenda.dart`、`lib/reminders.dart` 负责本地文件、周期计算、视图筛选与提醒队列。
 - `lib/sidebar.dart`、`lib/list_view.dart`、`lib/art.dart`、`lib/editor.dart`、`lib/preferences.dart` 提供清单、图形、编辑器和偏好设置。
 - `windows/runner/tray_host.cpp` 是 shike.exe 的入口，负责单实例、托盘和界面进程的启停。`reminder_schedule.cpp` 负责到期判断、重复周期和时间变化。没有待提醒事项时不轮询。

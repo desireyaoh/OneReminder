@@ -6,6 +6,7 @@
 #include <optional>
 #include <variant>
 
+#include "ai_credentials.h"
 #include "alarm_codec.h"
 #include "desktop_protocol.h"
 #include "flutter/generated_plugin_registrant.h"
@@ -87,6 +88,8 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   RegisterDesktopChannel();
+  speech_ = std::make_unique<shike::Speech>(
+      flutter_controller_->engine()->messenger());
   reminders_ = std::make_unique<shike::ReminderWindow>(
       GetHandle(), flutter_controller_->engine()->messenger());
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
@@ -98,6 +101,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  speech_.reset();
   reminders_.reset();
   if (desktop_channel_) {
     desktop_channel_->SetMethodCallHandler(nullptr);
@@ -116,6 +120,9 @@ void FlutterWindow::RegisterDesktopChannel() {
              std::unique_ptr<flutter::MethodResult<>> result) {
         if (call.method_name() == "version") {
           result->Success(EncodableValue(std::string(FLUTTER_VERSION)));
+        } else if (call.method_name() == "readAiSettings" ||
+                   call.method_name() == "writeAiSettings") {
+          shike::HandleAiCredentials(call, result.get());
         } else if (call.method_name() == "appearance") {
           const auto* mode = std::get_if<std::string>(call.arguments());
           if (!mode || (*mode != "light" && *mode != "dark" && *mode != "system")) {
