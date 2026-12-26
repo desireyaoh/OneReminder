@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -31,6 +33,11 @@ class _QueueTest {
   Future<void> open() async {
     const channel = MethodChannel('shike/desktop');
     final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      reminderWindow,
+      (_) async => throw MissingPluginException(),
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(reminderWindow, null));
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'alert');
       alerts.add(call.arguments as bool);
@@ -429,6 +436,74 @@ void main() {
         await app.dismiss();
       });
     }
+
+    testWidgets('主窗口修改内容时更新独立提醒，改期后丢弃旧操作并继续队列', (tester) async {
+      final first = _note('先到', due: earlier);
+      final next = _note('后到', due: now);
+      final app = _QueueTest(
+        tester,
+        NoteBook.empty().copyWith(notes: [first, next]),
+      );
+      await app.open();
+      final cards = <Map>[];
+      final refresh = <int>[];
+      final choices = <Completer<String>>[];
+      var idle = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        reminderWindow,
+        (call) async {
+          switch (call.method) {
+            case 'show':
+              cards.add(call.arguments as Map);
+              choices.add(Completer<String>());
+              return choices.last.future;
+            case 'refresh':
+              refresh.add(call.arguments as int);
+            case 'idle':
+              idle++;
+          }
+          return null;
+        },
+      );
+      await app.check(now);
+      expect(cards.single['note']['id'], first.id);
+      expect(app.queue.hasWaiting, isFalse);
+      app.book = app.book.copyWith(
+        notes: [
+          _note('先到', due: earlier, body: '有变化'),
+          next,
+        ],
+      );
+      app.queue.forgetChanged();
+      await tester.pumpAndSettle();
+      expect(refresh, [1]);
+      choices.single.complete('refresh');
+      await tester.pumpAndSettle();
+      expect(cards.last['note']['body'], '有变化');
+      app.book = app.book.copyWith(notes: [first.snooze(tomorrow), next]);
+      app.queue.forgetChanged();
+      await tester.pumpAndSettle();
+      expect(refresh, [1, 2]);
+      // A click can arrive while the request to retire the old card is in flight.
+      choices.last.complete('done');
+      await tester.pumpAndSettle();
+      expect(app.book.notes.first.dueAt, tomorrow);
+      expect(app.book.notes.first.done, isFalse);
+      expect(cards.last['note']['id'], next.id);
+      expect(idle, 0);
+      app.writable = false;
+      choices.last.complete('done');
+      await tester.pumpAndSettle();
+      expect(cards.last['failed'], isTrue);
+      expect(cards.last['note']['id'], next.id);
+      expect(cards.map((card) => card['serial']), [1, 2, 3, 4]);
+      app.writable = true;
+      choices.last.complete('snooze');
+      await tester.pumpAndSettle();
+      expect(app.book.notes.last.snoozedUntil, isNotNull);
+      expect(idle, 1);
+      expect(find.byType(Dialog), findsNothing);
+    });
 
     testWidgets('前一个弹窗保存失败时可重试，期间新到期的提醒排队显示', (tester) async {
       final app = _QueueTest(

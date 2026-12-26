@@ -13,6 +13,7 @@ Future<NoteStore> openApp(
   bool compact = false,
   NoteBook? book,
   Future<Object?> Function(MethodCall)? host,
+  Future<Object?> Function(MethodCall)? popup,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = compact
@@ -25,6 +26,11 @@ Future<NoteStore> openApp(
   final store = NoteStore(folder);
   if (book != null) store.save(book);
   final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(
+    reminderWindow,
+    popup ?? (_) async => throw MissingPluginException(),
+  );
+  addTearDown(() => messenger.setMockMethodCallHandler(reminderWindow, null));
   messenger.setMockMethodCallHandler(
     desktop,
     host ??
@@ -234,6 +240,132 @@ void main() {
     await tap(tester, find.text('保存'));
     expect(store.load().sound, false);
     expect(store.load().snoozeMinutes, 15);
+  });
+
+  testWidgets('独立提醒到点和处理时不遮盖编辑器、不改变焦点或草稿', (tester) async {
+    final when = DateTime.now().subtract(const Duration(minutes: 1));
+    final note = Note(id: '1', title: '交材料', createdAt: when, reminder: when);
+    final choice = Completer<String>();
+    final calls = <MethodCall>[];
+    final store = await openApp(
+      tester,
+      book: NoteBook.empty().copyWith(
+        notes: [note],
+        appearance: Appearance.dark,
+        snoozeMinutes: 15,
+      ),
+      popup: (call) async {
+        calls.add(call);
+        if (call.method == 'show') return choice.future;
+        return null;
+      },
+    );
+    await tap(tester, find.text('新建事项'));
+    await tester.enterText(find.byType(TextField).at(2), '还没写完的草稿');
+    final focus = FocusManager.instance.primaryFocus;
+    expect(focus, isNotNull);
+    final due = [
+      [note.id, when.millisecondsSinceEpoch],
+    ];
+    await fromDesktop(tester, 'remindersDue', due);
+    await fromDesktop(tester, 'remindersDue', due);
+    await tester.pumpAndSettle();
+    expect(calls.single.method, 'show');
+    expect(calls.single.arguments, {
+      'serial': 1,
+      'note': note.toJson(),
+      'minutes': 15,
+      'appearance': 'dark',
+      'failed': false,
+    });
+    expect(find.byType(ReminderCard), findsNothing);
+    expect(find.byType(Dialog), findsOneWidget);
+    expect(FocusManager.instance.primaryFocus, same(focus));
+    choice.complete('done');
+    await tester.pumpAndSettle();
+    expect(calls.map((call) => call.method), ['show', 'idle']);
+    expect(store.load().notes.single.done, isTrue);
+    expect(find.text('还没写完的草稿'), findsOneWidget);
+    expect(FocusManager.instance.primaryFocus, same(focus));
+    await tap(tester, find.text('保存'));
+    expect(store.load().notes.first.title, '还没写完的草稿');
+    expect(store.load().notes.last.done, isTrue);
+  });
+
+  testWidgets('独立窗口只显示当前事项，长内容滚动时操作按钮保持可见', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(420, 520);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(reminderWindow, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(reminderWindow, null);
+      reminderWindow.setMethodCallHandler(null);
+    });
+    reminderMain();
+    await tester.pump();
+    expect(calls.single.method, 'ready');
+    Future<void> present(int serial, String title, String body) async {
+      final now = DateTime.now();
+      const codec = StandardMethodCodec();
+      await messenger.handlePlatformMessage(
+        reminderWindow.name,
+        codec.encodeMethodCall(
+          MethodCall('present', {
+            'serial': serial,
+            'note': Note(
+              id: '$serial',
+              title: title,
+              body: body,
+              createdAt: now,
+              reminder: now,
+            ).toJson(),
+            'appearance': 'dark',
+            'minutes': 15,
+            'failed': false,
+          }),
+        ),
+        null,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('全部事项'), findsNothing);
+      expect(find.text(title), findsOneWidget);
+      expect(calls.last.method, 'fit');
+      expect(calls.last.arguments, [
+        serial,
+        tester.getSize(find.byType(ReminderCard)).height,
+      ]);
+    }
+
+    await present(1, '出发', '');
+    expect(tester.getSize(find.byType(ReminderCard)).height, lessThan(520));
+    await tester.tap(find.text('15 分钟后提醒'));
+    await tester.pumpAndSettle();
+    expect(calls.last.arguments, [1, 'snooze']);
+    await present(2, '工作清单' * 180, '正文' * 400);
+    expect(find.text('出发'), findsNothing);
+    final done = find.text('完成');
+    final position = tester.getCenter(done);
+    expect(done.hitTestable(), findsOneWidget);
+    await tester.drag(
+      find.byType(SingleChildScrollView),
+      const Offset(0, -200),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(done), position);
+    await tester.tap(done);
+    await tester.pumpAndSettle();
+    expect(calls.last.arguments, [2, 'done']);
+    tester.view.physicalSize = const Size(300, 240);
+    await present(3, '小屏幕', '正文' * 180);
+    await tester.tap(find.byTooltip('关闭本次提醒，保留待办'));
+    await tester.pumpAndSettle();
+    expect(calls.last.arguments, [3, 'dismiss']);
   });
 
   testWidgets('启动补提醒、稍后提醒后保留原计划', (tester) async {

@@ -23,6 +23,13 @@ constexpr UINT kRefreshReminders = WM_APP + 9;
 constexpr UINT kPump = WM_APP + 10;
 constexpr UINT kFinishClose = WM_APP + 11;
 constexpr UINT kReady = WM_APP + 12;
+constexpr UINT kRemindersIdle = WM_APP + 13;
+constexpr UINT kPresentReminder = WM_APP + 14;
+constexpr UINT kAttachReminder = WM_APP + 15;
+constexpr UINT kDismissReminder = WM_APP + 16;
+constexpr UINT kSnoozeReminder = WM_APP + 17;
+constexpr UINT kCompleteReminder = WM_APP + 18;
+constexpr UINT kReminderExited = WM_APP + 19;
 
 inline DWORD Owner(HWND window) {
   DWORD pid = 0;

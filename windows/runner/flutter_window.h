@@ -8,9 +8,10 @@
 
 #include <memory>
 
+#include "reminder_window.h"
 #include "win32_window.h"
 
-// Foreground-only process. The native tray host outlives this window.
+// The tray host may start this process just to handle a reminder.
 class FlutterWindow : public Win32Window {
  public:
   FlutterWindow(const flutter::DartProject& project, HWND host);
@@ -25,15 +26,16 @@ class FlutterWindow : public Win32Window {
  private:
   void RegisterDesktopChannel();
   void RequestClose(bool quit);
-  void Activate(bool alert = false);
-  void ClearAlert();
+  void Activate();
   bool ReceiveAlarms(const COPYDATASTRUCT& packet);
 
   flutter::DartProject project_;
   HWND host_;
   bool closing_ = false;
+  bool closing_hidden_ = false;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<>> desktop_channel_;
+  std::unique_ptr<shike::ReminderWindow> reminders_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

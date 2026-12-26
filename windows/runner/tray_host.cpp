@@ -35,7 +35,7 @@ class TrayHost {
   LRESULT Handle(UINT message, WPARAM wparam, LPARAM lparam);
   bool EnsureTrayIcon();
   void OpenTrayMenu();
-  bool Launch(const wchar_t* arguments = L"");
+  bool Launch(bool show_main, const wchar_t* arguments = L"");
   void Open(bool create = false);
   void Exit();
   void ChildExited();
@@ -51,7 +51,8 @@ class TrayHost {
   HANDLE process_ = nullptr;
   DWORD pid_ = 0;
   HWND ui_ = nullptr;
-  bool visible_ = false;
+  bool ready_ = false;
+  bool show_main_ = false;
   bool synced_ = false;
   bool closing_ = false;
   bool quitting_ = false;
@@ -85,7 +86,7 @@ int TrayHost::Run(HINSTANCE instance, const wchar_t* arguments) {
   tray_icon_.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_APP_ICON));
   wcscpy_s(tray_icon_.szTip, kTitle);
   EnsureTrayIcon();
-  if (!Launch(arguments)) {
+  if (!Launch(true, arguments)) {
     DestroyWindow(window_);
     return EXIT_FAILURE;
   }
@@ -113,7 +114,7 @@ int TrayHost::Run(HINSTANCE instance, const wchar_t* arguments) {
   }
 }
 
-bool TrayHost::Launch(const wchar_t* arguments) {
+bool TrayHost::Launch(bool show_main, const wchar_t* arguments) {
   PROCESS_INFORMATION info{};
   if (!StartSibling(L"shike_ui.exe", arguments, &info)) {
     MessageBox(window_, L"无法打开ONE提醒界面，请检查安装目录是否完整。", kTitle,
@@ -123,17 +124,21 @@ bool TrayHost::Launch(const wchar_t* arguments) {
   CloseHandle(info.hThread);
   process_ = info.hProcess;
   pid_ = info.dwProcessId;
-  AllowSetForegroundWindow(pid_);
+  show_main_ = show_main;
+  if (show_main) {
+    AllowSetForegroundWindow(pid_);
+  }
   return true;
 }
 
 void TrayHost::Open(bool create) {
   create_ |= create;
+  show_main_ = true;
   if (!process_) {
-    Launch();
+    Launch(true);
   } else if (closing_) {
     reopen_ = true;
-  } else if (visible_) {
+  } else if (ready_) {
     AllowSetForegroundWindow(pid_);
     PostMessage(ui_, create_ ? kNewNote : kActivate, 0, 0);
     create_ = false;
@@ -145,7 +150,7 @@ void TrayHost::Exit() {
     DestroyWindow(window_);
   } else if (closing_) {
     quitting_ = true;
-  } else if (visible_) {
+  } else if (ready_) {
     AllowSetForegroundWindow(pid_);
     PostMessage(ui_, kExit, 0, 0);
   } else {
@@ -158,7 +163,7 @@ void TrayHost::ChildExited() {
   process_ = nullptr;
   pid_ = 0;
   ui_ = nullptr;
-  visible_ = false;
+  ready_ = false;
   synced_ = false;
   const bool unexpected = !closing_;
   closing_ = false;
@@ -174,8 +179,9 @@ void TrayHost::ChildExited() {
       DestroyWindow(window_);
     }
   } else if (reopen_ || !pending_.empty()) {
+    const bool show_main = reopen_;
     reopen_ = false;
-    Launch();
+    Launch(show_main);
   }
 }
 
@@ -216,14 +222,22 @@ void TrayHost::Pump() {
     SetTimer(window_, kAlarmTimer, static_cast<UINT>(delay), nullptr);
   }
 
-  if (pending_.empty() || closing_ || !sending_.empty()) {
+  if (closing_ || !sending_.empty()) {
+    return;
+  }
+  if (pending_.empty()) {
+    // A reload can retire a stale deadline before it reaches the queue.
+    if (ready_ && synced_ && !show_main_) {
+      PostMessage(ui_, kRemindersIdle, reinterpret_cast<WPARAM>(window_), 0);
+    }
     return;
   }
   if (!process_) {
-    Launch();
+    // A timer needs the data owner, not a visible main window.
+    Launch(false);
     return;
   }
-  if (!synced_ || !visible_) {
+  if (!synced_ || !ready_) {
     return;
   }
   for (const auto& item : pending_) {
@@ -313,11 +327,11 @@ LRESULT TrayHost::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
       return TRUE;
     case kReady:
       if (IsUi(sender)) {
-        visible_ = true;
+        ready_ = true;
         if (exit_requested_) {
           exit_requested_ = false;
           Exit();
-        } else if (create_) {
+        } else if (show_main_) {
           Open();
         }
         PostMessage(window_, kPump, 0, 0);
@@ -381,7 +395,7 @@ LRESULT TrayHost::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
           pending->second = alarm;
         }
       }
-      if (visible_ && !closing_) {
+      if (ready_ && !closing_) {
         // Wait for the UI to parse the same local times in the new zone.
         synced_ = false;
         PostMessage(ui_, kRefreshReminders, 0, 0);

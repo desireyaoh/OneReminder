@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -52,6 +53,17 @@ Future<void> _tap(WidgetTester tester, String text) async {
   final target = find.text(text).last;
   await tester.ensureVisible(target);
   await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _scrollWheel(
+  WidgetTester tester,
+  Offset position,
+  double dy,
+) async {
+  await tester.sendEventToBinding(
+    PointerScrollEvent(position: position, scrollDelta: Offset(0, dy)),
+  );
   await tester.pumpAndSettle();
 }
 
@@ -123,6 +135,126 @@ void main() {
       DateTime(now.year, now.month, now.day + 1, 14, 30),
     );
     expect(saved()?.repeat, RepeatRule.weekly);
+  });
+
+  testWidgets('滚轮双向循环，时、分和日期互不影响', (tester) async {
+    final saved = await _openEditor(
+      tester,
+      initialReminder: DateTime(2099, 12, 31, 23, 59),
+    );
+    final fields = find.byType(TextField);
+    final wheels = find.byType(ListWheelScrollView);
+    String value(int field) =>
+        tester.widget<TextField>(fields.at(field)).controller!.text;
+    await tester.enterText(fields.first, '跨年');
+    await tester.tap(fields.at(2));
+    await tester.pumpAndSettle();
+    expect(wheels, findsNWidgets(2));
+    final minuteEdge = tester.getTopLeft(wheels.last) + const Offset(2, 2);
+    final hour = tester.getCenter(wheels.first);
+    await _scrollWheel(tester, minuteEdge, 120);
+    expect([value(2), value(3)], ['23', '00']);
+    await _scrollWheel(tester, hour, 120);
+    expect([value(2), value(3)], ['00', '00']);
+    await _scrollWheel(tester, hour, -120);
+    await _scrollWheel(tester, minuteEdge, -120);
+    expect([value(2), value(3)], ['23', '59']);
+    await _scrollWheel(tester, hour, 120);
+    await _tap(tester, '保存');
+    expect(saved()?.reminder, DateTime(2099, 12, 31, 0, 59));
+  });
+
+  testWidgets('小窗口从分钟框打开滚轮，点击选值，Esc 仅收起滚轮', (tester) async {
+    final saved = await _openEditor(
+      tester,
+      size: const Size(760, 490),
+      note: Note(
+        id: 'meeting',
+        title: '开会',
+        createdAt: DateTime(2026),
+        reminder: DateTime(2099, 6, 12, 18, 59),
+        repeat: RepeatRule.daily,
+      ),
+    );
+    final minute = find.byType(TextField).at(3);
+    final wheels = find.byType(ListWheelScrollView);
+    await tester.ensureVisible(minute);
+    await tester.tap(minute);
+    await tester.pumpAndSettle();
+    expect(wheels, findsNWidgets(2));
+    expect(tester.getTopLeft(wheels.first).dy, greaterThanOrEqualTo(0));
+    expect(tester.getBottomRight(wheels.last).dy, lessThanOrEqualTo(490));
+    await tester.tap(
+      find.descendant(of: wheels.last, matching: find.text('00')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: wheels.first, matching: find.text('17')),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(wheels, findsNothing);
+    expect(find.byType(Dialog), findsOneWidget);
+    await _tap(tester, '保存');
+    expect(saved()?.reminder, DateTime(2099, 6, 12, 17));
+    expect(saved()?.repeat, RepeatRule.daily);
+  });
+
+  testWidgets('手动输入和滚轮可交替使用，点击快捷时间直接生效', (tester) async {
+    final saved = await _openEditor(tester);
+    final fields = find.byType(TextField);
+    final wheels = find.byType(ListWheelScrollView);
+    await tester.enterText(fields.first, '散步');
+    await _tap(tester, '明天 09:00');
+    await tester.tap(fields.at(2));
+    await tester.pumpAndSettle();
+    await tester.enterText(fields.at(2), '14');
+    await tester.pumpAndSettle();
+    expect(wheels, findsNothing);
+    await tester.tap(fields.at(3));
+    await tester.pumpAndSettle();
+    await _scrollWheel(tester, tester.getCenter(wheels.first), 100);
+    expect(tester.widget<TextField>(fields.at(2)).controller!.text, '15');
+    await _tap(tester, '明天 09:00');
+    expect(wheels, findsNothing);
+    await tester.tap(fields.at(3));
+    await tester.pumpAndSettle();
+    await _scrollWheel(tester, tester.getCenter(wheels.last), -100);
+    await _tap(tester, '保存');
+    final now = DateTime.now();
+    expect(
+      saved()?.reminder,
+      DateTime(now.year, now.month, now.day + 1, 9, 59),
+    );
+  });
+
+  testWidgets('滚轮可修正无效输入，未选择时保留原值', (tester) async {
+    final saved = await _openEditor(
+      tester,
+      initialReminder: DateTime(2099, 4, 8, 12, 38),
+    );
+    final fields = find.byType(TextField);
+    final wheels = find.byType(ListWheelScrollView);
+    await tester.enterText(fields.first, '出发');
+    await tester.enterText(fields.at(3), '60');
+    await tester.tap(fields.at(3));
+    await tester.pumpAndSettle();
+    await _tap(tester, '保存');
+    expect(find.text('请填写有效的时、分'), findsOneWidget);
+    await tester.tap(fields.at(3));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(of: wheels.last, matching: find.text('00')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('请填写有效的时、分'), findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(saved()?.reminder, DateTime(2099, 4, 8, 12));
+    expect(wheels, findsNothing);
   });
 
   testWidgets('小窗口可打开日期选择，拦截过期新提醒', (tester) async {

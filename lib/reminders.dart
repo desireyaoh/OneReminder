@@ -8,6 +8,7 @@ import 'art.dart';
 import 'notes.dart';
 
 const desktop = MethodChannel('shike/desktop');
+const reminderWindow = MethodChannel('shike/reminder');
 
 // Only scheduling metadata crosses the process boundary. Snoozing changes
 // the next deadline without moving the calendar time of a recurring note.
@@ -39,7 +40,9 @@ class ReminderQueue {
   final _notified = <String, ({_Plan plan, DateTime? next})>{};
   final _pending = <Note>[];
   bool _active = false;
-  bool get hasWaiting => _pending.length > 1;
+  int _serial = 0;
+  Note? _showing;
+  bool get hasWaiting => _showing == null && _pending.length > 1;
 
   // A notification can cross an edit, a completion or a snooze in flight.
   void deliver(Object? payload, DateTime now) {
@@ -59,9 +62,18 @@ class ReminderQueue {
         if (!n.done && _notified.containsKey(n.id)) n.id: _plan(n),
     };
     _notified.removeWhere((id, time) => active[id] != time.plan);
+    final showing = _showing;
+    if (showing != null) {
+      final current = _current(showing);
+      if (current == null ||
+          current.title != showing.title ||
+          current.body != showing.body) {
+        unawaited(reminderWindow.invokeMethod<void>('refresh', _serial));
+      }
+    }
   }
 
-  // The foreground fallback and the host both feed the same dialog queue.
+  // The foreground fallback and the host both feed the same queue.
   void check(DateTime now, {Set<(String, int)>? targets}) {
     final book = read();
     final nowMs = now.millisecondsSinceEpoch;
@@ -96,21 +108,21 @@ class ReminderQueue {
         _pending.add(note);
       }
     }
-    unawaited(_raise(book.sound));
+    unawaited(_alert(book.sound));
     if (!_active) unawaited(_present());
   }
 
-  Future<void> _raise(bool sound) async {
+  Future<void> _alert(bool sound) async {
     try {
       await desktop.invokeMethod<void>('alert', sound);
     } on PlatformException catch (e) {
-      debugPrint('窗口唤起失败：$e');
+      debugPrint('提醒声音播放失败：$e');
     } on MissingPluginException {
       // The in-app dialog is also usable without a Windows host.
     }
   }
 
-  // A time-zone refresh can replace the book while a dialog is open.
+  // A time-zone refresh can replace the book while a reminder is open.
   Note? _current(Note queued) {
     final item = read().notes.where((n) => n.id == queued.id).firstOrNull;
     if (item == null || item.done || _plan(item) != _plan(queued)) return null;
@@ -119,156 +131,195 @@ class ReminderQueue {
 
   Future<void> _present() async {
     _active = true;
+    var native = false;
+    var failed = false;
     try {
       while (context.mounted && _pending.isNotEmpty) {
         final note = _current(_pending.first);
         if (note == null) {
           _pending.removeAt(0);
+          failed = false;
           continue;
         }
-        final minutes = read().snoozeMinutes;
-        await showDialog<void>(
+        final book = read();
+        final minutes = book.snoozeMinutes;
+        String? action;
+        try {
+          _showing = note;
+          action = await reminderWindow.invokeMethod<String>('show', {
+            'serial': ++_serial,
+            'note': note.toJson(),
+            'minutes': minutes,
+            'appearance': book.appearance.name,
+            'failed': failed,
+          });
+          native = true;
+        } on MissingPluginException {
+          // Widget tests and hosts without a desktop window use the same card.
+        } on PlatformException catch (error) {
+          debugPrint('独立提醒窗口不可用：$error');
+        } finally {
+          _showing = null;
+        }
+        if (!context.mounted) return;
+        action ??= await showDialog<String>(
           context: context,
           barrierDismissible: false,
-          builder: (ctx) {
-            bool failed = false;
-            return StatefulBuilder(
-              builder: (context, refresh) {
-                void apply(Note Function(Note) update) {
-                  final current = _current(note);
-                  if (current == null || save(update(current))) {
-                    Navigator.pop(ctx);
-                  } else {
-                    refresh(() => failed = true);
-                  }
-                }
-
-                return Dialog(
-                  child: SizedBox(
-                    width: 420,
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(26),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              CircleAvatar(
-                                radius: 22,
-                                backgroundColor: context.selection,
-                                child: Icon(
-                                  Icons.notifications_active_outlined,
-                                  color: context.blue,
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  '到点提醒',
-                                  style: TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.bold,
-                                    color: context.ink,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: '关闭本次提醒，保留待办',
-                                onPressed: () => Navigator.pop(ctx),
-                                icon: Icon(
-                                  Icons.close_rounded,
-                                  color: context.muted,
-                                  size: 20,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 20),
-                          Text(
-                            note.title,
-                            style: TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.bold,
-                              color: context.ink,
-                            ),
-                          ),
-                          if (note.body.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8),
-                              child: Text(
-                                note.body,
-                                maxLines: 5,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: context.muted,
-                                  height: 1.6,
-                                ),
-                              ),
-                            ),
-                          const SizedBox(height: 12),
-                          Text(
-                            '${timeLabel(note.dueAt!, DateTime.now())}${switch (note.repeat) {
-                              RepeatRule.once => '',
-                              RepeatRule.daily => '  ·  每天',
-                              RepeatRule.weekly => '  ·  每周',
-                            }}',
-                            style: TextStyle(
-                              color: context.blue,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (failed)
-                            Text(
-                              '无法保存，请检查数据目录的写入权限。',
-                              style: TextStyle(color: context.warning),
-                            ),
-                          const SizedBox(height: 24),
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 8,
-                            children: [
-                              OutlinedButton.icon(
-                                icon: const Icon(
-                                  Icons.snooze_rounded,
-                                  size: 18,
-                                ),
-                                onPressed: () => apply(
-                                  (current) => current.snooze(
-                                    DateTime.now().add(
-                                      Duration(minutes: minutes),
-                                    ),
-                                  ),
-                                ),
-                                label: Text('$minutes 分钟后提醒'),
-                              ),
-                              FilledButton.icon(
-                                icon: const Icon(Icons.done_rounded, size: 18),
-                                onPressed: () => apply(
-                                  (current) =>
-                                      current.toggleDone(DateTime.now()),
-                                ),
-                                label: Text(
-                                  note.repeat == RepeatRule.once
-                                      ? '完成'
-                                      : '完成本次',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-            );
-          },
+          builder: (ctx) => Dialog(
+            child: ReminderCard(
+              note: note,
+              minutes: minutes,
+              failed: failed,
+              onAction: (value) => Navigator.pop(ctx, value),
+            ),
+          ),
         );
-        _pending.removeAt(0);
+        if (!context.mounted) return;
+        if (action == 'refresh') continue;
+        // The user can change the schedule while the separate window is open.
+        final current = _current(note);
+        final update = switch (action) {
+          'done' => current?.toggleDone(DateTime.now()),
+          'snooze' => current?.snooze(
+            DateTime.now().add(Duration(minutes: minutes)),
+          ),
+          _ => null,
+        };
+        failed = update != null && !save(update);
+        if (!failed) _pending.removeAt(0);
       }
     } finally {
       _active = false;
+      if (native && context.mounted) {
+        await reminderWindow.invokeMethod<void>('idle');
+      }
     }
+  }
+}
+
+class ReminderCard extends StatelessWidget {
+  const ReminderCard({
+    super.key,
+    required this.note,
+    required this.minutes,
+    required this.failed,
+    required this.onAction,
+  });
+
+  final Note note;
+  final int minutes;
+  final bool failed;
+  final ValueChanged<String> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final card = Padding(
+      padding: const EdgeInsets.all(26),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 22,
+                backgroundColor: context.selection,
+                child: Icon(
+                  Icons.notifications_active_outlined,
+                  color: context.blue,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  '到点提醒',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: context.ink,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '关闭本次提醒，保留待办',
+                onPressed: () => onAction('dismiss'),
+                icon: Icon(Icons.close_rounded, color: context.muted, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          Flexible(
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    note.title,
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      color: context.ink,
+                    ),
+                  ),
+                  if (note.body.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        note.body,
+                        style: TextStyle(color: context.muted, height: 1.6),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            '${timeLabel(note.dueAt!, DateTime.now())}${switch (note.repeat) {
+              RepeatRule.once => '',
+              RepeatRule.daily => '  ·  每天',
+              RepeatRule.weekly => '  ·  每周',
+            }}',
+            style: TextStyle(color: context.blue, fontWeight: FontWeight.w600),
+          ),
+          if (failed)
+            Text(
+              '无法保存，请检查数据目录的写入权限。',
+              style: TextStyle(color: context.warning),
+            ),
+          const SizedBox(height: 24),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                icon: const Icon(Icons.snooze_rounded, size: 18),
+                onPressed: () => onAction('snooze'),
+                label: Text('$minutes 分钟后提醒'),
+              ),
+              FilledButton.icon(
+                icon: const Icon(Icons.done_rounded, size: 18),
+                onPressed: () => onAction('done'),
+                label: Text(note.repeat == RepeatRule.once ? '完成' : '完成本次'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    return SizedBox(
+      width: 420,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          // Keep the actions visible unless the screen cannot fit them.
+          if (bounds.maxHeight < 360 ||
+              bounds.maxWidth < 340 ||
+              MediaQuery.textScalerOf(context).scale(14) > 21) {
+            return SingleChildScrollView(child: card);
+          }
+          return card;
+        },
+      ),
+    );
   }
 }

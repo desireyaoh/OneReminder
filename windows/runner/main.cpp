@@ -4,6 +4,7 @@
 
 #include "desktop_protocol.h"
 #include "flutter_window.h"
+#include "reminder_window.h"
 #include "utils.h"
 
 namespace {
@@ -37,6 +38,15 @@ int RunApplication(HWND host) {
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t* command_line, _In_ int show_command) {
+  if (wcscmp(command_line, shike::kReminderArgument) == 0) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const int result = shike::RunReminderWindow(
+        FindWindow(Win32Window::kWindowClassName, nullptr));
+    if (SUCCEEDED(com)) {
+      CoUninitialize();
+    }
+    return result;
+  }
   HWND host = FindWindow(shike::kHostClass, nullptr);
   // Launching the UI executable directly must not create a second writer.
   if (!host || !shike::Request(host, shike::kAttachUi, 0, GetCurrentProcessId())) {

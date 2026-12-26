@@ -14,6 +14,53 @@ import 'sidebar.dart';
 
 void main() => runApp(ShikeApp(store: NoteStore()));
 
+// Only the main engine opens NoteStore. The popup renders a snapshot and
+// returns a choice, even when the main window has never been shown.
+@pragma('vm:entry-point')
+void reminderMain() {
+  WidgetsFlutterBinding.ensureInitialized();
+  reminderWindow.setMethodCallHandler((call) async {
+    if (call.method != 'present') throw MissingPluginException();
+    final data = call.arguments as Map;
+    final serial = data['serial'] as int;
+    final card = GlobalKey();
+    // The navigator would otherwise request native focus on its first frame.
+    runApp(
+      ExcludeFocus(
+        child: _AppShell(
+          appearance: Appearance.values.byName(data['appearance'] as String),
+          home: Material(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ReminderCard(
+                key: card,
+                note: Note.fromJson(
+                  Map<String, dynamic>.from(data['note'] as Map),
+                ),
+                minutes: data['minutes'] as int,
+                failed: data['failed'] as bool,
+                onAction: (action) => reminderWindow.invokeMethod<void>(
+                  'action',
+                  [serial, action],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final size = card.currentContext?.size;
+      if (size != null) {
+        unawaited(
+          reminderWindow.invokeMethod<void>('fit', [serial, size.height]),
+        );
+      }
+    });
+  });
+  unawaited(reminderWindow.invokeMethod<void>('ready'));
+}
+
 class ShikeApp extends StatefulWidget {
   const ShikeApp({super.key, required this.store});
   final NoteStore store;
@@ -43,20 +90,33 @@ class _ShikeAppState extends State<ShikeApp> {
   }
 
   @override
+  Widget build(BuildContext context) => _AppShell(
+    appearance: _appearance,
+    home: _Home(widget.store, _initialBook, _initialError, _setAppearance),
+  );
+}
+
+class _AppShell extends StatelessWidget {
+  const _AppShell({required this.appearance, required this.home});
+
+  final Appearance appearance;
+  final Widget home;
+
+  @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'ONE提醒',
     debugShowCheckedModeBanner: false,
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    themeMode: switch (_appearance) {
+    themeMode: switch (appearance) {
       Appearance.system => ThemeMode.system,
       Appearance.light => ThemeMode.light,
       Appearance.dark => ThemeMode.dark,
     },
     theme: _theme(Brightness.light),
     darkTheme: _theme(Brightness.dark),
-    home: _Home(widget.store, _initialBook, _initialError, _setAppearance),
+    home: home,
   );
 
   ThemeData _theme(Brightness brightness) {
@@ -197,6 +257,8 @@ class _HomeState extends State<_Home> {
         return _readError == null;
       case 'prepareForTray':
         return _prepareForTray(quit: call.arguments == true);
+      case 'finishReminders':
+        return _prepareForTray(quit: call.arguments == true, background: true);
       default:
         throw MissingPluginException();
     }
@@ -268,11 +330,14 @@ class _HomeState extends State<_Home> {
     if (_readError == null) _queue.check(DateTime.now());
   }
 
-  Future<bool> _prepareForTray({required bool quit}) async {
+  Future<bool> _prepareForTray({
+    required bool quit,
+    bool background = false,
+  }) async {
     if (_preparingForTray) return false;
     _preparingForTray = true;
     try {
-      if (quit) return await _confirmClose(quit: true);
+      if (quit) return background || await _confirmClose(quit: true);
       if (_readError != null) return false;
       if (_lastSync == null || _fallback != null) _syncReminders();
       // A save can arrive while an earlier snapshot is awaiting its reply.
@@ -285,7 +350,7 @@ class _HomeState extends State<_Home> {
           _message('后台提醒同步失败，无法收起到托盘。请保持窗口打开。');
           return false;
         }
-        if (!await _confirmClose(quit: false)) return false;
+        if (!background && !await _confirmClose(quit: false)) return false;
         if (pending != _lastSync) continue;
         return _readError == null;
       }

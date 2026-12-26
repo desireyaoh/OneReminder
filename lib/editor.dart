@@ -1,8 +1,11 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'art.dart';
 import 'notes.dart';
+
+String _two(int value) => value.toString().padLeft(2, '0');
 
 Future<Note?> showNoteEditor(
   BuildContext context, {
@@ -50,6 +53,7 @@ class _NoteEditorState extends State<_NoteEditor> {
   final _titleFocus = FocusNode();
   final _hour = TextEditingController();
   final _minute = TextEditingController();
+  final _timeMenu = MenuController();
   late bool _pinned = widget.note?.pinned ?? false;
   late RepeatRule _repeat = widget.note?.repeat ?? RepeatRule.once;
   String? _categoryId;
@@ -78,8 +82,6 @@ class _NoteEditorState extends State<_NoteEditor> {
     _minute.dispose();
     super.dispose();
   }
-
-  String _two(int value) => value.toString().padLeft(2, '0');
 
   void _setTime(DateTime time) {
     _date = time;
@@ -462,15 +464,7 @@ class _NoteEditorState extends State<_NoteEditor> {
               ),
             ),
             const SizedBox(width: 12),
-            _timeField(_hour, '时'),
-            Text(
-              '  :  ',
-              style: TextStyle(
-                color: context.muted,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            _timeField(_minute, '分'),
+            _timeFields(),
             const SizedBox(width: 12),
             SizedBox(
               width: 114,
@@ -530,10 +524,38 @@ class _NoteEditorState extends State<_NoteEditor> {
     );
   }
 
+  Widget _timeFields() {
+    return RawMenuAnchor(
+      controller: _timeMenu,
+      overlayBuilder: _timePicker,
+      child: Focus(
+        skipTraversal: true,
+        onFocusChange: (focused) {
+          if (!focused) _timeMenu.close();
+        },
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _timeField(_hour, '时'),
+            Text(
+              '  :  ',
+              style: TextStyle(
+                color: context.muted,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            _timeField(_minute, '分'),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _timeField(TextEditingController controller, String label) {
     return SizedBox(
       width: 54,
       child: TextField(
+        groupId: _timeMenu,
         controller: controller,
         decoration: _input(label),
         keyboardType: TextInputType.number,
@@ -541,14 +563,194 @@ class _NoteEditorState extends State<_NoteEditor> {
           FilteringTextInputFormatter.digitsOnly,
           LengthLimitingTextInputFormatter(2),
         ],
-        onTap: () => controller.selection = TextSelection(
-          baseOffset: 0,
-          extentOffset: controller.text.length,
-        ),
-        onChanged: (_) => setState(() => _error = null),
+        onTap: () {
+          controller.selection = TextSelection(
+            baseOffset: 0,
+            extentOffset: controller.text.length,
+          );
+          if (!_timeMenu.isOpen) _timeMenu.open();
+        },
+        onChanged: (_) {
+          _timeMenu.close();
+          setState(() => _error = null);
+        },
         style: TextStyle(fontSize: 14, color: context.ink),
         textAlign: TextAlign.center,
       ),
+    );
+  }
+
+  Widget _timePicker(BuildContext context, RawMenuOverlayInfo info) {
+    const width = 168.0;
+    const gap = 6.0;
+    const padding = 8.0;
+    const headerHeight = 24.0;
+    const height = padding * 2 + headerHeight + 5 * _TimeWheel.itemHeight;
+    final anchor = info.anchorRect;
+    final below = info.overlaySize.height - anchor.bottom;
+    final above = anchor.top >= below;
+    final space = above ? anchor.top : below;
+    final header = TextStyle(fontSize: 13, color: context.muted);
+    return Positioned(
+      left: anchor.center.dx - width / 2,
+      top: above ? null : anchor.bottom + gap,
+      bottom: above ? info.overlaySize.height - anchor.top + gap : null,
+      width: width,
+      height: (space - 2 * gap).clamp(0.0, height),
+      child: TapRegion(
+        groupId: info.tapRegionGroupId,
+        onTapOutside: (_) => _timeMenu.close(),
+        child: Material(
+          color: context.scheme.surface,
+          elevation: 6,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: context.line),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(padding),
+            child: Column(
+              children: [
+                SizedBox(
+                  height: headerHeight,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      Text('小时', style: header),
+                      Text('分钟', style: header),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Container(
+                        height: _TimeWheel.itemHeight,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: context.selection,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(':', style: TextStyle(color: context.blue)),
+                      ),
+                      Row(children: [_wheel(_hour, 24), _wheel(_minute, 60)]),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _wheel(TextEditingController field, int count) {
+    final value = int.tryParse(field.text) ?? 0;
+    return Expanded(
+      child: _TimeWheel(
+        count: count,
+        value: value < count ? value : 0,
+        onChanged: (value) => setState(() {
+          field.value = TextEditingValue(
+            text: _two(value),
+            selection: const TextSelection(baseOffset: 0, extentOffset: 2),
+          );
+          _error = null;
+        }),
+      ),
+    );
+  }
+}
+
+class _TimeWheel extends StatefulWidget {
+  const _TimeWheel({
+    required this.count,
+    required this.value,
+    required this.onChanged,
+  });
+
+  static const itemHeight = 32.0;
+  final int count;
+  final int value;
+  final ValueChanged<int> onChanged;
+
+  @override
+  State<_TimeWheel> createState() => _TimeWheelState();
+}
+
+class _TimeWheelState extends State<_TimeWheel> {
+  late final _controller = FixedExtentScrollController(
+    initialItem: widget.value,
+    keepScrollOffset: false,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _scroll(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      final step = event.scrollDelta.dy > 0 ? 1 : -1;
+      _controller.jumpToItem(_controller.selectedItem + step);
+    });
+  }
+
+  Widget _item(BuildContext context, int index) {
+    final value = index % widget.count;
+    final selected = value == widget.value;
+    return InkWell(
+      canRequestFocus: false,
+      borderRadius: BorderRadius.circular(8),
+      onTap: () {
+        if (index == _controller.selectedItem) {
+          widget.onChanged(value);
+        } else {
+          _controller.jumpToItem(index);
+        }
+      },
+      child: Center(
+        child: Text(
+          _two(value),
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+            color: selected ? context.blue : context.muted,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final behavior = ScrollConfiguration.of(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ListWheelScrollView.useDelegate(
+          controller: _controller,
+          itemExtent: _TimeWheel.itemHeight,
+          physics: const FixedExtentScrollPhysics(),
+          scrollBehavior: behavior.copyWith(
+            scrollbars: false,
+            dragDevices: {...behavior.dragDevices, PointerDeviceKind.mouse},
+          ),
+          onSelectedItemChanged: (index) =>
+              widget.onChanged(index % widget.count),
+          childDelegate: ListWheelChildBuilderDelegate(builder: _item),
+        ),
+        // Claim one step per tick across the whole wheel, including gaps
+        // between projected rows. Taps and drags still reach the list.
+        Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerSignal: _scroll,
+        ),
+      ],
     );
   }
 }

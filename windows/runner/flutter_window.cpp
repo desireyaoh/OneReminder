@@ -15,8 +15,6 @@ namespace {
 using flutter::EncodableList;
 using flutter::EncodableValue;
 using Reply = flutter::MethodResultFunctions<>;
-constexpr UINT_PTR kAlertTimer = 101;
-constexpr UINT kPositionFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
 bool Accepted(const EncodableValue* value) {
   const auto* accepted = std::get_if<bool>(value);
@@ -72,6 +70,9 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  // Do not allow the navigator's initial focus request to activate a hidden
+  // window during a background launch. Activate enables it on explicit open.
+  EnableWindow(GetHandle(), FALSE);
   RECT frame = GetClientArea();
 
   // The size here must match the window dimensions to avoid unnecessary surface
@@ -86,8 +87,10 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   RegisterDesktopChannel();
+  reminders_ = std::make_unique<shike::ReminderWindow>(
+      GetHandle(), flutter_controller_->engine()->messenger());
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
-    Show();
+    // Only an explicit open request from the tray may show this window.
     PostMessage(host_, shike::kReady, reinterpret_cast<WPARAM>(GetHandle()), 0);
   });
   flutter_controller_->ForceRedraw();
@@ -95,6 +98,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  reminders_.reset();
   if (desktop_channel_) {
     desktop_channel_->SetMethodCallHandler(nullptr);
     desktop_channel_.reset();
@@ -122,7 +126,6 @@ void FlutterWindow::RegisterDesktopChannel() {
                                         : std::optional<bool>(*mode == "dark"));
           result->Success();
         } else if (call.method_name() == "alert") {
-          Activate(true);
           const auto* sound = std::get_if<bool>(call.arguments());
           if (sound && *sound) {
             MessageBeep(MB_ICONINFORMATION);
@@ -173,6 +176,7 @@ void FlutterWindow::RequestClose(bool quit) {
     return;
   }
   closing_ = true;
+  closing_hidden_ = !IsWindowVisible(GetHandle());
   bool exit = quit || !IsWindow(host_);
   if (!exit) {
     DWORD_PTR ready = 0;
@@ -187,8 +191,11 @@ void FlutterWindow::RequestClose(bool quit) {
     exit = ready == 0;
   }
   auto cancel = [this]() { closing_ = false; };
+  // A hidden UI was either started for this batch or already confirmed its
+  // close. Flush the last save without opening a second, invisible dialog.
   desktop_channel_->InvokeMethod(
-      "prepareForTray", std::make_unique<EncodableValue>(exit),
+      closing_hidden_ ? "finishReminders" : "prepareForTray",
+      std::make_unique<EncodableValue>(exit),
       std::make_unique<Reply>(
           [this, exit](const EncodableValue* value) {
             if (Accepted(value)) {
@@ -202,8 +209,9 @@ void FlutterWindow::RequestClose(bool quit) {
           cancel));
 }
 
-void FlutterWindow::Activate(bool alert) {
+void FlutterWindow::Activate() {
   HWND hwnd = GetHandle();
+  EnableWindow(hwnd, TRUE);
   if (IsIconic(hwnd)) {
     ShowWindow(hwnd, SW_RESTORE);
   } else if (!IsWindowVisible(hwnd)) {
@@ -211,24 +219,10 @@ void FlutterWindow::Activate(bool alert) {
   }
   SetForegroundWindow(hwnd);
 
-  // Windows may prevent a background app from taking focus. Briefly raise the
-  // reminder above other windows without permanently pinning it there.
-  if (alert) {
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kPositionFlags);
-    if (!SetTimer(hwnd, kAlertTimer, 1800, nullptr)) {
-      ClearAlert();
-    }
-  }
   if (GetForegroundWindow() != hwnd) {
     FLASHWINFO flash{sizeof(FLASHWINFO), hwnd, FLASHW_TRAY, 4, 0};
     FlashWindowEx(&flash);
   }
-}
-
-void FlutterWindow::ClearAlert() {
-  HWND hwnd = GetHandle();
-  KillTimer(hwnd, kAlertTimer);
-  SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kPositionFlags);
 }
 
 LRESULT
@@ -238,12 +232,22 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_CLOSE:
     case shike::kExit:
-      if (message == shike::kExit) {
+      if (message == shike::kExit && IsWindowVisible(hwnd)) {
         Activate();
       }
       RequestClose(message == shike::kExit);
       return 0;
     case shike::kFinishClose:
+      if (closing_hidden_ && IsWindowVisible(hwnd)) {
+        // The user reopened the main window while the final sync was in flight.
+        closing_ = false;
+        return 0;
+      }
+      if (!wparam && reminders_ && reminders_->open()) {
+        ShowWindow(hwnd, SW_HIDE);
+        closing_ = false;
+        return 0;
+      }
       if (closing_ &&
           (!IsWindow(host_) ||
            shike::Request(host_, shike::kClosing,
@@ -251,6 +255,26 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         DestroyWindow(hwnd);
       } else {
         closing_ = false;
+      }
+      return 0;
+    case shike::kPresentReminder:
+    case shike::kAttachReminder:
+    case shike::kDismissReminder:
+    case shike::kSnoozeReminder:
+    case shike::kCompleteReminder:
+    case shike::kReminderExited:
+      return reminders_ && reminders_->Handle(message, wparam, lparam);
+    case shike::kRemindersIdle:
+      if (reinterpret_cast<HWND>(wparam) == host_ && reminders_ &&
+          reminders_->open()) {
+        // Only Dart knows when the current card and its queued siblings finish.
+        return 0;
+      }
+      if (reminders_ && !reminders_->pending()) {
+        reminders_->Release();
+        if (!IsWindowVisible(hwnd)) {
+          RequestClose(false);
+        }
       }
       return 0;
     case shike::kActivate:
@@ -268,12 +292,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_COPYDATA:
       return reinterpret_cast<HWND>(wparam) == host_ && lparam &&
              ReceiveAlarms(*reinterpret_cast<COPYDATASTRUCT*>(lparam));
-    case WM_TIMER:
-      if (wparam == kAlertTimer) {
-        ClearAlert();
-        return 0;
-      }
-      break;
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.

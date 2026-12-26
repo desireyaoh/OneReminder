@@ -21,6 +21,11 @@ constexpr UINT kResizeQuietMs = 85;
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+// Windows 11 attributes, also usable when building with older SDK headers.
+constexpr DWORD kCaptionColor = 35;
+constexpr DWORD kTextColor = 36;
+constexpr COLORREF kDefaultColor = 0xFFFFFFFF;
+
 /// Registry key for app theme preference.
 ///
 /// A value of 0 indicates apps should use dark mode. A non-zero or missing
@@ -254,6 +259,9 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_SETTINGCHANGE:
+      UpdateTheme(hwnd);
+      break;
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);
       return 0;
@@ -296,7 +304,10 @@ void Win32Window::SetChildContent(HWND content) {
   SetParent(content, window_handle_);
   ResizeContent();
 
-  SetFocus(child_content_);
+  // A reminder can start the UI process with its main window hidden.
+  if (GetActiveWindow() == window_handle_) {
+    SetFocus(child_content_);
+  }
 }
 
 RECT Win32Window::GetClientArea() {
@@ -339,5 +350,19 @@ void Win32Window::UpdateTheme(HWND const window) {
     BOOL enable_dark_mode = dark_mode_.value_or(light_mode == 0);
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &enable_dark_mode, sizeof(enable_dark_mode));
+
+    // Match surface and ink in lib/main.dart unless Windows controls contrast.
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof(contrast);
+    COLORREF caption = kDefaultColor;
+    COLORREF text = kDefaultColor;
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, &contrast,
+                              0) &&
+        !(contrast.dwFlags & HCF_HIGHCONTRASTON)) {
+      caption = enable_dark_mode ? RGB(20, 29, 44) : RGB(255, 255, 255);
+      text = enable_dark_mode ? RGB(234, 240, 251) : RGB(24, 37, 66);
+    }
+    DwmSetWindowAttribute(window, kCaptionColor, &caption, sizeof(caption));
+    DwmSetWindowAttribute(window, kTextColor, &text, sizeof(text));
   }
 }
