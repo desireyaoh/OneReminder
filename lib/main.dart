@@ -16,7 +16,21 @@ import 'sidebar.dart';
 import 'smart_input.dart';
 import 'speech.dart';
 
-void main() => runApp(ShikeApp(store: NoteStore()));
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final settings = await loadAiSettings(AiSettings.fromEnvironment());
+  runApp(ShikeApp(store: NoteStore(), aiSettings: settings));
+}
+
+Future<AiSettings> loadAiSettings(AiSettings environment) async {
+  try {
+    final saved = await desktop.invokeMethod<String>('readOpenAiKey');
+    return environment.withSavedKey(saved ?? '');
+  } on Exception {
+    // Do not silently switch accounts if Credential Manager is unavailable.
+    return environment.withSavedKey('', readFailed: true);
+  }
+}
 
 // Only the main engine opens NoteStore. The popup renders a snapshot and
 // returns a choice, even when the main window has never been shown.
@@ -69,10 +83,12 @@ class ShikeApp extends StatefulWidget {
   const ShikeApp({
     super.key,
     required this.store,
+    required this.aiSettings,
     this.recognizer,
     this.speech,
   });
   final NoteStore store;
+  final AiSettings aiSettings;
   final ReminderRecognizer? recognizer;
   final SpeechInput? speech;
 
@@ -108,6 +124,7 @@ class _ShikeAppState extends State<ShikeApp> {
       _initialBook,
       _initialError,
       _setAppearance,
+      aiSettings: widget.aiSettings,
       recognizer: widget.recognizer,
       speech: widget.speech,
     ),
@@ -215,6 +232,7 @@ class _Home extends StatefulWidget {
     this.initialBook,
     this.initialError,
     this.onAppearance, {
+    required this.aiSettings,
     this.recognizer,
     this.speech,
   });
@@ -222,6 +240,7 @@ class _Home extends StatefulWidget {
   final Object? initialError;
   final ValueChanged<Appearance> onAppearance;
   final NoteStore store;
+  final AiSettings aiSettings;
   final ReminderRecognizer? recognizer;
   final SpeechInput? speech;
 
@@ -235,8 +254,8 @@ class _HomeState extends State<_Home> {
   final _input = GlobalKey<SmartInputState>();
   late final _recognizer = widget.recognizer ?? ReminderRecognizer();
   late final _speech = widget.speech ?? SpeechInput();
-  AiSettings? _ai;
-  late final Future<void> _aiReady;
+  late AiSettings _source = widget.aiSettings;
+  AiSettings get _ai => _source.withEnabled(_book.aiTypingEnabled);
   final _searchFocus = FocusNode();
   final _workspace = FocusNode(skipTraversal: true);
   final _list = ScrollController();
@@ -260,33 +279,9 @@ class _HomeState extends State<_Home> {
     _readError = widget.initialError;
     if (_readError == null) _load(initial: widget.initialBook);
     desktop.setMethodCallHandler(_handleDesktop);
-    _aiReady = _readAiSettings();
     _timer = Timer.periodic(const Duration(minutes: 1), (_) {
       setState(() => _now = DateTime.now());
     });
-  }
-
-  Future<void> _readAiSettings() async {
-    try {
-      final raw = await desktop.invokeMethod<String>('readAiSettings');
-      final settings = AiSettings.decode(raw);
-      if (mounted) setState(() => _ai = settings);
-    } on Exception {
-      if (!mounted) return;
-      setState(() => _ai = AiSettings.empty);
-      _message('无法读取 AI 配置，已切换为普通待办。请检查设置。');
-    }
-  }
-
-  Future<void> _configureAi() async {
-    await _aiReady;
-    if (!mounted) return;
-    _input.currentState?.cancelWork();
-    final settings = await _trackEditor(showAiPreferences(context, _ai!));
-    if (settings == null || !mounted) return;
-    _quick.resetConversation();
-    _quick.localOnly = false;
-    setState(() => _ai = settings);
   }
 
   Future<Object?> _handleDesktop(MethodCall call) async {
@@ -717,22 +712,39 @@ class _HomeState extends State<_Home> {
         path: widget.store.file.path,
         trayReady: ready,
         version: version,
-        onConfigureAi: _configureAi,
+        aiSettings: _ai,
+        recognizer: _recognizer,
         onExit: () => desktop.invokeMethod<void>('exit'),
       ),
     );
     if (prefs != null && mounted) {
-      final changed = _book.appearance != prefs.appearance;
-      if (_commit(
-            _book.copyWith(
-              sound: prefs.sound,
-              snoozeMinutes: prefs.minutes,
-              appearance: prefs.appearance,
-            ),
-          ) &&
-          changed) {
-        await _applyAppearance();
+      final previous = _book;
+      final sourceChanged =
+          _source.apiKey != prefs.aiSettings.apiKey ||
+          _source.readFailed != prefs.aiSettings.readFailed;
+      setState(() => _source = prefs.aiSettings);
+      if (sourceChanged) {
+        _quick.changeTypingDefault(previous.aiTypingEnabled);
       }
+      if (previous.sound == prefs.sound &&
+          previous.snoozeMinutes == prefs.minutes &&
+          previous.appearance == prefs.appearance &&
+          previous.aiTypingEnabled == prefs.aiTypingEnabled) {
+        return;
+      }
+      final saved = _commit(
+        _book.copyWith(
+          sound: prefs.sound,
+          snoozeMinutes: prefs.minutes,
+          appearance: prefs.appearance,
+          aiTypingEnabled: prefs.aiTypingEnabled,
+        ),
+      );
+      if (!saved) return;
+      if (previous.aiTypingEnabled != prefs.aiTypingEnabled) {
+        _quick.changeTypingDefault(prefs.aiTypingEnabled);
+      }
+      if (previous.appearance != prefs.appearance) await _applyAppearance();
     }
   }
 
@@ -839,22 +851,18 @@ class _HomeState extends State<_Home> {
                           ),
                         ),
                       SizedBox(height: small ? 14 : 22),
-                      if (_view == Section.all ||
-                          _view == Section.category) ...[
-                        if (_ai == null)
-                          const SizedBox(height: 56)
-                        else
-                          SmartInput(
-                            key: _input,
-                            draft: _quick,
-                            settings: _ai!,
-                            recognizer: _recognizer,
-                            speech: _speech,
-                            configure: _configureAi,
-                            save: _quickAdd,
-                            message: _message,
-                          ),
-                      ] else
+                      if (_view == Section.all || _view == Section.category)
+                        SmartInput(
+                          key: _input,
+                          draft: _quick,
+                          settings: _ai,
+                          recognizer: _recognizer,
+                          speech: _speech,
+                          configure: _settings,
+                          save: _quickAdd,
+                          message: _message,
+                        )
+                      else
                         Text(
                           switch (_view) {
                             Section.search => '共找到 ${items.length} 项，包含已完成事项',

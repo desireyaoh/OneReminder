@@ -8,15 +8,25 @@ import 'art.dart';
 import 'recognition.dart';
 import 'speech.dart';
 
+enum _TypingMode { standard, localOnly, localDraft }
+
 // Keep unfinished text and follow-ups when the list temporarily hides the field.
 class SmartDraft {
   final text = TextEditingController();
   final inputs = <String>[];
-  final _audioConsent = <(String, String)>{};
+  bool _audioConsent = false;
   String? question;
-  bool localOnly = false;
+  _TypingMode _typing = _TypingMode.standard;
 
   bool get hasDraft => inputs.isNotEmpty || text.text.trim().isNotEmpty;
+
+  void changeTypingDefault(bool enabled) {
+    resetConversation();
+    // Turning on AI must not send a draft written in local mode.
+    _typing = enabled && hasDraft
+        ? _TypingMode.localDraft
+        : _TypingMode.standard;
+  }
 
   void resetConversation() {
     if (inputs.isNotEmpty) {
@@ -61,7 +71,11 @@ class SmartInputState extends State<SmartInput> {
   Uint8List? _retryAudio;
   _Phase _phase = _Phase.idle;
   SmartDraft get _draft => widget.draft;
-  bool get _smart => widget.settings.enabled && !_draft.localOnly;
+  bool get _available => widget.settings.validationError == null;
+  bool get _smart =>
+      _available &&
+      widget.settings.enabled &&
+      _draft._typing == _TypingMode.standard;
   bool get _sendText => _smart || _draft.question != null;
   bool get busy => _phase != _Phase.idle;
 
@@ -91,29 +105,21 @@ class SmartInputState extends State<SmartInput> {
   }
 
   void _switchMode() {
-    if (!widget.settings.enabled) {
+    if (!_available || !widget.settings.enabled) {
       widget.configure();
       return;
     }
     setState(() {
       _draft.resetConversation();
-      _draft.localOnly = !_draft.localOnly;
+      _draft._typing = _smart ? _TypingMode.localOnly : _TypingMode.standard;
     });
     _focus.requestFocus();
   }
 
-  // An explicit answer to a voice prompt belongs to that conversation, even
-  // when the default for unrelated typed notes is local only.
-  AiSettings get _textSettings {
-    final settings = widget.settings;
-    if (settings.enabled) return settings;
-    return AiSettings(
-      baseUrl: settings.baseUrl,
-      model: settings.model,
-      audioModel: settings.audioModel,
-      apiKey: settings.apiKey,
-      allowInsecureHttp: settings.allowInsecureHttp,
-    );
+  void _finishLocalDraft() {
+    if (_draft._typing == _TypingMode.localDraft) {
+      setState(() => _draft._typing = _TypingMode.standard);
+    }
   }
 
   Future<void> _submit([Uint8List? audio]) async {
@@ -121,9 +127,16 @@ class SmartInputState extends State<SmartInput> {
     if (audio == null) {
       if (busy || value.isEmpty) return;
       if (!_sendText) {
-        if (widget.save(Recognition(title: value))) _draft.text.clear();
+        if (widget.save(Recognition(title: value))) {
+          _draft.text.clear();
+          _finishLocalDraft();
+        }
         return;
       }
+    }
+    if (!_available) {
+      widget.configure();
+      return;
     }
 
     final id = ++_generation;
@@ -135,7 +148,8 @@ class SmartInputState extends State<SmartInput> {
     try {
       final result = audio == null
           ? await widget.recognizer.recognize(
-              _textSettings,
+              // An explicit voice follow-up can include a typed answer.
+              widget.settings.withEnabled(true),
               inputs,
               DateTime.now(),
             )
@@ -185,9 +199,8 @@ class SmartInputState extends State<SmartInput> {
               width: 380,
               child: SingleChildScrollView(
                 child: Text(
-                  '结束录音或录满 30 秒后，录音和本轮对话文字将发送至 ${url.authority}，'
-                  '由上游模型 ${settings.audioModel} 识别提醒。取消录音不会上传。'
-                  '${url.scheme == 'http' ? '\n\n当前使用 HTTP 明文传输。' : ''}',
+                  '结束录音或录满 30 秒后，录音和本轮对话文字将发送至 OpenAI（${url.authority}），'
+                  '由 ${settings.model} 识别提醒。取消录音不会上传。',
                 ),
               ),
             ),
@@ -209,7 +222,7 @@ class SmartInputState extends State<SmartInput> {
   Future<void> _listen() async {
     if (busy) return;
     final settings = widget.settings;
-    if (settings.validationError != null) {
+    if (!_available) {
       widget.configure();
       return;
     }
@@ -218,10 +231,9 @@ class SmartInputState extends State<SmartInput> {
       return;
     }
     final id = ++_generation;
-    final endpoint = (settings.baseUrl, settings.audioModel);
-    if (!_draft._audioConsent.contains(endpoint)) {
+    if (!_draft._audioConsent) {
       if (!await _confirmUpload(settings) || !_active(id)) return;
-      _draft._audioConsent.add(endpoint);
+      _draft._audioConsent = true;
     }
     setState(() => _phase = _Phase.preparing);
     try {
@@ -276,17 +288,22 @@ class SmartInputState extends State<SmartInput> {
       _Phase.recognizing => '正在识别提醒…',
       _Phase.retry => '点击重试才会重发本次录音',
     };
-    final mode = switch ((question, widget.settings.enabled, _smart)) {
+    final mode = switch ((
+      question,
+      _available && widget.settings.enabled,
+      _smart,
+    )) {
       (String _, _, _) => '本次回答将发送给 AI',
-      (_, false, _) => '配置 AI 智能提醒',
+      (_, false, _) => 'AI 智能提醒设置',
       (_, true, true) => '文字输入切换为普通待办',
       (_, true, false) => '文字输入切换为 AI 智能提醒',
     };
-    final hint = question != null
-        ? '回答将发送给 AI，支持语音或文字'
-        : _smart
-        ? '试试「明天下午三点提醒我开会」'
-        : '快速添加事项，按 Enter 保存';
+    final hint = switch ((question, _available, _smart)) {
+      (String _, _, _) => '回答将发送给 AI，支持语音或文字',
+      (_, false, _) => '本地待办，点 AI 查看密钥设置',
+      (_, true, true) => '试试「明天下午三点提醒我开会」',
+      (_, true, false) => '快速添加事项，按 Enter 保存',
+    };
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -407,6 +424,9 @@ class SmartInputState extends State<SmartInput> {
                     child: TextField(
                       focusNode: _focus,
                       controller: _draft.text,
+                      onChanged: (value) {
+                        if (value.trim().isEmpty) _finishLocalDraft();
+                      },
                       onSubmitted: (_) => _submit(),
                       style: TextStyle(fontSize: 15, color: context.ink),
                       decoration: InputDecoration(

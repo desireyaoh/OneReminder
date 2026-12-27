@@ -37,19 +37,19 @@ bool TestCredentials(wchar_t* target) {
     std::fprintf(stderr, "Failed at %d\n", __LINE__); \
     return false;                                    \
   }
-  const std::string first = R"({"model":"测试","apiKey":"dummy"})";
-  CHECK(invoke("readAiSettings") && value.empty());
-  CHECK(invoke("writeAiSettings", EncodableValue(first)));
-  CHECK(invoke("readAiSettings") && value == first);
+  const std::string first = "test-placeholder";
+  CHECK(invoke("readOpenAiKey") && value.empty());
+  CHECK(invoke("writeOpenAiKey", EncodableValue(first)));
+  CHECK(invoke("readOpenAiKey") && value == first);
   const std::string limit(CRED_MAX_CREDENTIAL_BLOB_SIZE, 'a');
-  CHECK(invoke("writeAiSettings", EncodableValue(limit)));
-  CHECK(!invoke("writeAiSettings", EncodableValue(limit + "x")));
-  CHECK(error == "ai_settings_too_large");
-  CHECK(!invoke("writeAiSettings", EncodableValue(false)));
-  CHECK(invoke("readAiSettings") && value == limit);
-  CHECK(invoke("writeAiSettings", EncodableValue("")));
-  CHECK(invoke("writeAiSettings", EncodableValue("")));
-  CHECK(invoke("readAiSettings") && value.empty());
+  CHECK(invoke("writeOpenAiKey", EncodableValue(limit)));
+  CHECK(!invoke("writeOpenAiKey", EncodableValue(limit + "x")));
+  CHECK(error == "openai_key_too_large");
+  CHECK(!invoke("writeOpenAiKey", EncodableValue(false)));
+  CHECK(invoke("readOpenAiKey") && value == limit);
+  CHECK(invoke("writeOpenAiKey", EncodableValue("")));
+  CHECK(invoke("writeOpenAiKey", EncodableValue("")));
+  CHECK(invoke("readOpenAiKey") && value.empty());
   return true;
 }
 

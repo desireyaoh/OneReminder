@@ -2,39 +2,34 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/services.dart' show MethodCall;
+import 'package:flutter/services.dart' show MethodCall, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shike/ai_settings.dart';
+import 'package:shike/main.dart';
 import 'package:shike/notes.dart';
 import 'package:shike/recognition.dart';
 import 'package:shike/speech.dart';
 
 import 'home_test.dart' show fromDesktop, openApp, tap;
 
-const _settings = AiSettings(
-  baseUrl: 'https://example.com/v1',
-  model: 'deepseek-v4.1-flash',
-  apiKey: 'test-placeholder',
-);
-
-final _textOff = AiSettings(
-  baseUrl: _settings.baseUrl,
-  model: _settings.model,
-  apiKey: _settings.apiKey,
-  enabled: false,
-);
+const _settings = AiSettings.forTesting(apiKey: 'test-placeholder');
 
 class _Host {
-  String credentials = _settings.encode();
   final schedules = <List>[];
+  String storedKey = '';
+  bool refuse = false;
+  int writes = 0;
 
   Future<Object?> call(MethodCall call) async {
     switch (call.method) {
-      case 'readAiSettings':
-        return credentials;
-      case 'writeAiSettings':
-        credentials = call.arguments as String;
+      case 'readOpenAiKey':
+        if (refuse) throw PlatformException(code: 'read');
+        return storedKey;
+      case 'writeOpenAiKey':
+        if (refuse) throw PlatformException(code: 'write');
+        writes++;
+        storedKey = call.arguments as String;
         return null;
       case 'syncReminders':
         schedules.add(call.arguments as List);
@@ -42,7 +37,7 @@ class _Host {
       case 'trayReady':
         return true;
       case 'version':
-        return '1.2.1+6';
+        return '1.2.3+8';
       default:
         return null;
     }
@@ -96,6 +91,24 @@ class _Recognizer implements ReminderRecognizer {
   }
 }
 
+Future<NoteStore> _open(
+  WidgetTester tester, {
+  required _Recognizer recognizer,
+  _Host? host,
+  _Speech? speech,
+  AiSettings aiSettings = _settings,
+  bool typingEnabled = true,
+  bool compact = false,
+}) => openApp(
+  tester,
+  book: NoteBook.empty().copyWith(aiTypingEnabled: typingEnabled),
+  aiSettings: aiSettings,
+  host: (host ?? _Host()).call,
+  recognizer: recognizer,
+  speech: speech ?? _Speech(),
+  compact: compact,
+);
+
 Future<void> _enter(WidgetTester tester, String value) async {
   await tester.enterText(find.byType(TextField).last, value);
   await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -108,40 +121,47 @@ Future<void> _firstRecording(WidgetTester tester) async {
 }
 
 void main() {
-  test('服务地址、传输确认与凭据边界', () {
-    expect(
-      AiSettings.normalizeUrl(' https://example.com/ '),
-      _settings.baseUrl,
+  testWidgets('设置中的联通测试只发送样例，未确认、取消或认证失败不上传录音', (tester) async {
+    final now = DateTime.now();
+    final speech = _Speech();
+    final ai = _Recognizer()
+      ..replies.addAll([
+        () => throw const RecognitionException('验证失败', statusCode: 401),
+        () => Recognition(
+          title: '开会',
+          reminder: DateTime(now.year, now.month, now.day + 1, 15),
+        ),
+        () => Recognition(
+          title: '取快递',
+          reminder: DateTime(now.year, now.month, now.day + 2, 9, 30),
+          transcript: '后天上午九点半取快递',
+        ),
+      ]);
+    final store = await _open(
+      tester,
+      recognizer: ai,
+      speech: speech,
+      typingEnabled: false,
     );
-    expect(
-      AiSettings.normalizeUrl('https://example.com/v1/chat/completions/'),
-      _settings.baseUrl,
-    );
-    expect(AiSettings.decode(_settings.encode()).apiKey, _settings.apiKey);
-    expect(
-      AiSettings.decode(_settings.encode()).audioModel,
-      'DM Gemini-3.6-flash',
-    );
-    expect(AiSettings.decode('').enabled, isFalse);
-    expect(() => AiSettings.decode('{}'), throwsFormatException);
-    for (final url in [
-      'file:///tmp/data',
-      'https://example.com?key=hello',
-      'https://user:pass@example.com',
-      'http://example.com',
-      'http://localhost.other.com',
-      'https://example.com:65536',
-    ]) {
-      expect(
-        AiSettings(
-          baseUrl: url,
-          model: 'model',
-          apiKey: 'token',
-        ).validationError,
-        isNotNull,
-        reason: url,
-      );
-    }
+    await tap(tester, find.text('设置'));
+    await tap(tester, find.text('测试识别'));
+    expect(ai.requests, isEmpty);
+    await tap(tester, find.text('取消'));
+    expect(ai.requests, isEmpty);
+    await tap(tester, find.text('测试识别'));
+    await tap(tester, find.text('开始测试'));
+    expect(find.textContaining('语音未发送'), findsOneWidget);
+    expect(ai.recordings, isEmpty);
+    await tap(tester, find.text('完成'));
+    await tap(tester, find.text('测试识别'));
+    await tap(tester, find.text('开始测试'));
+    expect(find.textContaining('语音通过'), findsOneWidget);
+    expect(find.textContaining('文字通过'), findsOneWidget);
+    expect(String.fromCharCodes(ai.recordings.single.take(4)), 'RIFF');
+    expect(speech.starts, 0);
+    expect(store.load().notes, isEmpty);
+    await tap(tester, find.text('完成'));
+    await tap(tester, find.text('取消'));
   });
 
   testWidgets('文字建提醒沿用分类、同步周期到托盘，撤销后清除计划', (tester) async {
@@ -156,9 +176,9 @@ void main() {
           repeat: RepeatRule.weekly,
         ),
       );
-    final store = await openApp(
+    final store = await _open(
       tester,
-      host: host.call,
+      host: host,
       recognizer: ai,
       compact: true,
     );
@@ -193,9 +213,8 @@ void main() {
         ),
         () => const Recognition(title: '取书'),
       ]);
-    final store = await openApp(
+    final store = await _open(
       tester,
-      host: _Host().call,
       recognizer: ai,
       speech: _Speech(),
       compact: true,
@@ -226,16 +245,11 @@ void main() {
       ..replies.add(
         () => const Recognition(title: '买牛奶', transcript: '记一下买牛奶'),
       );
-    final store = await openApp(
-      tester,
-      host: _Host().call,
-      speech: speech,
-      recognizer: ai,
-    );
+    final store = await _open(tester, speech: speech, recognizer: ai);
     final mic = find.byTooltip('语音创建提醒');
     await tap(tester, mic);
-    expect(find.textContaining('example.com'), findsOneWidget);
-    expect(find.textContaining(_settings.audioModel), findsOneWidget);
+    expect(find.textContaining('api.openai.com'), findsOneWidget);
+    expect(find.textContaining(_settings.model), findsOneWidget);
     await tap(tester, find.text('取消'));
     expect(speech.starts, 0);
     await _firstRecording(tester);
@@ -254,7 +268,6 @@ void main() {
   });
 
   testWidgets('打字关闭 AI 时保护本地草稿，语音追问仍可用语音或文字补答', (tester) async {
-    final host = _Host()..credentials = _textOff.encode();
     final speech = _Speech();
     final ai = _Recognizer()
       ..replies.addAll([
@@ -265,9 +278,9 @@ void main() {
           reminder: DateTime.now().add(const Duration(days: 1)),
         ),
       ]);
-    final store = await openApp(
+    final store = await _open(
       tester,
-      host: host.call,
+      typingEnabled: false,
       speech: speech,
       recognizer: ai,
       compact: true,
@@ -297,7 +310,7 @@ void main() {
     expect(ai.recordings, hasLength(2));
     expect(store.load().notes.first.title, '开会');
     expect(store.load().notes.first.reminder, isNotNull);
-    expect(AiSettings.decode(host.credentials).enabled, isFalse);
+    expect(store.load().aiTypingEnabled, isFalse);
     expect(find.byTooltip('添加到清单'), findsOneWidget);
   });
 
@@ -309,12 +322,7 @@ void main() {
         () => const Recognition(title: '开会', transcript: '开会'),
         () => throw const RecognitionException('语音服务超时'),
       ]);
-    final store = await openApp(
-      tester,
-      host: _Host().call,
-      speech: speech,
-      recognizer: ai,
-    );
+    final store = await _open(tester, speech: speech, recognizer: ai);
     await tester.enterText(find.byType(TextField).last, '明天下午三点');
     await _firstRecording(tester);
     await tap(tester, find.text('结束录音'));
@@ -335,16 +343,15 @@ void main() {
   });
 
   testWidgets('语音结果写入失败保留转写，重新提交不降级为普通待办', (tester) async {
-    final host = _Host()..credentials = _textOff.encode();
     final time = DateTime.now().add(const Duration(days: 1));
     final ai = _Recognizer()
       ..replies.addAll([
         () => Recognition(title: '开会', transcript: '明早九点开会', reminder: time),
         () => Recognition(title: '开会', reminder: time),
       ]);
-    final store = await openApp(
+    final store = await _open(
       tester,
-      host: host.call,
+      typingEnabled: false,
       speech: _Speech(),
       recognizer: ai,
     );
@@ -362,12 +369,7 @@ void main() {
   testWidgets('切换分类后丢弃语音识别的迟到结果', (tester) async {
     final result = Completer<Recognition>();
     final ai = _Recognizer()..replies.add(() => result.future);
-    final store = await openApp(
-      tester,
-      host: _Host().call,
-      speech: _Speech(),
-      recognizer: ai,
-    );
+    final store = await _open(tester, speech: _Speech(), recognizer: ai);
     await _firstRecording(tester);
     await tester.tap(find.text('结束录音'));
     await tester.pump();
@@ -381,20 +383,38 @@ void main() {
     expect(find.text('记一下读书'), findsNothing);
   });
 
-  testWidgets('未配置服务时麦克风打开设置，不启动录音', (tester) async {
-    final host = _Host()..credentials = '';
+  testWidgets('未检测到密钥时禁用 AI 开关和录音，打字仍只写本机', (tester) async {
     final speech = _Speech();
-    await openApp(tester, host: host.call, speech: speech);
+    final ai = _Recognizer();
+    final store = await _open(
+      tester,
+      recognizer: ai,
+      speech: speech,
+      aiSettings: const AiSettings.forTesting(apiKey: ''),
+      compact: true,
+    );
+    expect(find.textContaining('本地待办，点 AI'), findsOneWidget);
     await tap(tester, find.byTooltip('语音创建提醒'));
-    expect(find.text('打字时默认启用 AI'), findsOneWidget);
+    expect(find.textContaining('OPENAI_API_KEY'), findsOneWidget);
+    expect(find.byKey(const ValueKey('openAiKey')), findsOneWidget);
+    expect(find.textContaining('gpt-6.3-astra'), findsOneWidget);
+    final toggle = tester.widget<Switch>(
+      find.byKey(const ValueKey('aiTypingEnabled')),
+    );
+    expect(toggle.onChanged, isNull);
+    expect(toggle.value, isFalse);
     expect(speech.starts, 0);
     await tap(tester, find.byTooltip('关闭'));
+    await _enter(tester, '明天下午三点提醒我开会');
+    expect(store.load().notes.single.title, '明天下午三点提醒我开会');
+    expect(store.load().notes.single.reminder, isNull);
+    expect(ai.requests, isEmpty);
   });
 
   testWidgets('切换分类取消识别，迟到的回复不会写入，普通模式不联网', (tester) async {
     final result = Completer<Recognition>();
     final ai = _Recognizer()..replies.add(() => result.future);
-    final store = await openApp(tester, host: _Host().call, recognizer: ai);
+    final store = await _open(tester, recognizer: ai);
     await _enter(tester, '明天开会');
     await tester.tap(find.text('工作'));
     await tester.pumpAndSettle();
@@ -416,7 +436,7 @@ void main() {
         () => const Recognition(question: '几点提醒你？'),
         () => const Recognition(title: '开会'),
       ]);
-    final store = await openApp(tester, host: _Host().call, recognizer: ai);
+    final store = await _open(tester, recognizer: ai);
     await _enter(tester, '明天开会');
     await tester.pumpAndSettle();
     expect(find.text('无法连接 AI 服务'), findsOneWidget);
@@ -431,35 +451,140 @@ void main() {
     obstruction.deleteSync();
   });
 
-  testWidgets('首次配置需确认明文传输，保存独立于笔记，换地址不沿用密钥', (tester) async {
-    final host = _Host()..credentials = '';
-    final store = await openApp(tester, host: host.call, compact: true);
-    await tap(tester, find.byTooltip('配置 AI 智能提醒'));
-    final fields = find.descendant(
-      of: find.byType(Dialog).last,
-      matching: find.byType(TextField),
+  testWidgets('手动配置密钥后立即启用，重新打开不回填，取消不改动，移除后停用', (tester) async {
+    final host = _Host();
+    const empty = AiSettings.forTesting(apiKey: '');
+    final store = await _open(
+      tester,
+      recognizer: _Recognizer(),
+      host: host,
+      aiSettings: empty,
+      typingEnabled: false,
+      compact: true,
     );
-    await tester.enterText(fields.first, 'http://example.com');
-    await tester.pumpAndSettle();
-    await tester.enterText(fields.last, _settings.apiKey);
-    await tap(tester, find.text('保存'));
-    expect(host.credentials, isEmpty);
-    await tap(tester, find.byType(Checkbox));
-    await tap(tester, find.text('保存'));
-    final saved = AiSettings.decode(host.credentials);
-    expect(saved.allowInsecureHttp, isTrue);
-    expect(saved.baseUrl, 'http://example.com/v1');
-    expect(saved.apiKey, _settings.apiKey);
-    expect(find.byTooltip('识别并添加'), findsOneWidget);
+    final field = find.byKey(const ValueKey('openAiKey'));
+    final toggle = find.byKey(const ValueKey('aiTypingEnabled'));
     await tap(tester, find.text('设置'));
-    await tap(tester, find.text('配置 AI 服务'));
-    await tester.enterText(fields.first, 'https://another.example.com/v1');
+    expect(tester.widget<TextField>(field).obscureText, isTrue);
+    await tester.enterText(field, '  example-credential  ');
+    await tester.pumpAndSettle();
+    await tap(tester, toggle);
     await tap(tester, find.text('保存'));
-    expect(AiSettings.decode(host.credentials).baseUrl, saved.baseUrl);
-    await tap(tester, find.text('清除配置'));
-    await tap(tester, find.text('确认清除'));
-    expect(host.credentials, isEmpty);
+    expect(host.storedKey, 'example-credential');
+    expect(find.byTooltip('识别并添加'), findsOneWidget);
+    expect(store.file.readAsStringSync(), isNot(contains(host.storedKey)));
+    expect(
+      File('${store.file.path}.bak').readAsStringSync(),
+      isNot(contains(host.storedKey)),
+    );
+    final restored = await loadAiSettings(empty);
+    expect(restored.apiKey, host.storedKey);
+    await tap(tester, find.text('设置'));
+    expect(
+      tester
+          .widget<EditableText>(
+            find.descendant(of: field, matching: find.byType(EditableText)),
+          )
+          .controller
+          .text,
+      isEmpty,
+    );
+    await tester.enterText(field, 'discarded');
+    await tap(tester, find.text('取消'));
+    expect(host.writes, 1);
+    await tap(tester, find.text('设置'));
+    await tap(tester, find.text('移除'));
+    await tap(tester, find.text('撤回移除'));
+    await tap(tester, find.text('移除'));
     await tap(tester, find.text('保存'));
+    expect(host.storedKey, isEmpty);
+    expect(store.load().aiTypingEnabled, isFalse);
+    expect(find.textContaining('本地待办，点 AI'), findsOneWidget);
+  });
+
+  testWidgets('凭据错误不切换账户，替换和清除后正确恢复环境变量', (tester) async {
+    final host = _Host()..storedKey = 'original';
+    await _open(
+      tester,
+      recognizer: _Recognizer(),
+      host: host,
+      aiSettings: _settings.withSavedKey(host.storedKey),
+    );
+    final field = find.byKey(const ValueKey('openAiKey'));
+    await tap(tester, find.text('设置'));
+    await tester.enterText(field, 'invalid key');
+    await tap(tester, find.text('保存'));
+    expect(host.writes, 0);
+    expect(find.textContaining('密钥格式无效'), findsOneWidget);
+    host.refuse = true;
+    expect((await loadAiSettings(_settings)).validationError, isNotNull);
+    await tester.enterText(field, 'replacement');
+    await tap(tester, find.text('保存'));
+    expect(host.storedKey, 'original');
+    expect(find.textContaining('无法更新 Windows 凭据'), findsOneWidget);
+    host.refuse = false;
+    await tap(tester, find.text('保存'));
+    expect((await loadAiSettings(_settings)).apiKey, 'replacement');
+    await tap(tester, find.text('设置'));
+    await tap(tester, find.text('移除'));
+    await tap(tester, find.text('保存'));
+    expect((await loadAiSettings(_settings)).apiKey, _settings.apiKey);
+    expect(find.byTooltip('识别并添加'), findsOneWidget);
+  });
+
+  testWidgets('开关保存后生效，原有草稿留在本机，重启后沿用选择且不写入密钥', (tester) async {
+    final ai = _Recognizer()..replies.add(() => const Recognition(title: '取书'));
+    final speech = _Speech();
+    final store = await _open(
+      tester,
+      recognizer: ai,
+      speech: speech,
+      typingEnabled: false,
+      compact: true,
+    );
+    final toggle = find.byKey(const ValueKey('aiTypingEnabled'));
+    await tester.enterText(find.byType(TextField).last, '本机草稿');
+    await tap(tester, find.byTooltip('AI 智能提醒设置'));
+    expect(find.textContaining('已检测到 OPENAI_API_KEY'), findsOneWidget);
+    expect(find.textContaining('gpt-6.3-astra'), findsOneWidget);
+    expect(find.textContaining(_settings.apiKey), findsNothing);
+    await tap(tester, toggle);
+    await tap(tester, find.byTooltip('关闭'));
+    expect(store.load().aiTypingEnabled, isFalse);
+    await tap(tester, find.byTooltip('AI 智能提醒设置'));
+    await tap(tester, toggle);
+    await tap(tester, find.text('保存'));
+    expect(store.load().aiTypingEnabled, isTrue);
+    await tap(tester, find.byTooltip('语音创建提醒'));
+    expect(speech.starts, 0);
+    expect(find.text('继续录音'), findsNothing);
+    await tap(tester, find.byTooltip('添加到清单'));
+    expect(store.load().notes.single.title, '本机草稿');
+    expect(ai.requests, isEmpty);
+    expect(find.byTooltip('识别并添加'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(
+      ShikeApp(
+        store: store,
+        aiSettings: _settings,
+        recognizer: ai,
+        speech: speech,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _enter(tester, '记一下取书');
+    await tester.pumpAndSettle();
+    expect(ai.requests.single, ['记一下取书']);
+    await tap(tester, find.text('设置'));
+    await tap(tester, toggle);
+    await tap(tester, find.text('保存'));
+    expect(store.load().aiTypingEnabled, isFalse);
+    expect(find.byTooltip('添加到清单'), findsOneWidget);
     expect(store.file.readAsStringSync(), isNot(contains(_settings.apiKey)));
+    expect(
+      File('${store.file.path}.bak').readAsStringSync(),
+      isNot(contains(_settings.apiKey)),
+    );
   });
 }

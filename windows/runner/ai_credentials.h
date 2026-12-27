@@ -17,48 +17,49 @@ namespace ai_credentials {
 
 inline void Handle(wchar_t* target, const flutter::MethodCall<>& call,
                    flutter::MethodResult<>* result) {
-  if (call.method_name() == "readAiSettings") {
+  if (call.method_name() == "readOpenAiKey") {
     PCREDENTIALW entry = nullptr;
     if (!CredReadW(target, CRED_TYPE_GENERIC, 0, &entry)) {
       if (GetLastError() == ERROR_NOT_FOUND) {
         result->Success(flutter::EncodableValue(""));
       } else {
-        result->Error("ai_settings_read", "Cannot read AI settings");
+        result->Error("openai_key_read", "Cannot read OpenAI key");
       }
       return;
     }
     flutter::EncodableValue response("");
-    auto& json = std::get<std::string>(response);
+    auto& key = std::get<std::string>(response);
     if (entry->CredentialBlob && entry->CredentialBlobSize) {
-      json.assign(reinterpret_cast<const char*>(entry->CredentialBlob),
+      key.assign(reinterpret_cast<const char*>(entry->CredentialBlob),
                   entry->CredentialBlobSize);
       SecureZeroMemory(entry->CredentialBlob, entry->CredentialBlobSize);
     }
     CredFree(entry);
     result->Success(response);
-    SecureZeroMemory(json.data(), json.size());
+    SecureZeroMemory(key.data(), key.size());
     return;
   }
 
-  if (call.method_name() != "writeAiSettings") {
+  if (call.method_name() != "writeOpenAiKey") {
     result->NotImplemented();
     return;
   }
-  const auto* json = std::get_if<std::string>(call.arguments());
-  if (!json) {
-    result->Error("ai_settings_argument", "Expected AI settings as a string");
-  } else if (json->empty()) {
+  const auto* key =
+      call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
+  if (!key) {
+    result->Error("openai_key_argument", "Expected OpenAI key as a string");
+  } else if (key->empty()) {
     if (CredDeleteW(target, CRED_TYPE_GENERIC, 0) ||
         GetLastError() == ERROR_NOT_FOUND) {
       result->Success();
     } else {
-      result->Error("ai_settings_delete", "Cannot remove AI settings");
+      result->Error("openai_key_delete", "Cannot remove OpenAI key");
     }
-  } else if (json->size() > CRED_MAX_CREDENTIAL_BLOB_SIZE) {
-    result->Error("ai_settings_too_large", "AI settings exceed credential limit");
+  } else if (key->size() > CRED_MAX_CREDENTIAL_BLOB_SIZE) {
+    result->Error("openai_key_too_large", "OpenAI key exceeds credential limit");
   } else {
-    // Replace the endpoint and key together in one per-user, non-roaming entry.
-    std::string blob = *json;
+    // Keep the official API key separate from legacy relay credentials.
+    std::string blob = *key;
     CREDENTIALW entry{};
     entry.Type = CRED_TYPE_GENERIC;
     entry.TargetName = target;
@@ -70,7 +71,7 @@ inline void Handle(wchar_t* target, const flutter::MethodCall<>& call,
     if (saved) {
       result->Success();
     } else {
-      result->Error("ai_settings_write", "Cannot save AI settings");
+      result->Error("openai_key_write", "Cannot save OpenAI key");
     }
   }
 }
@@ -79,7 +80,7 @@ inline void Handle(wchar_t* target, const flutter::MethodCall<>& call,
 
 inline void HandleAiCredentials(const flutter::MethodCall<>& call,
                                 flutter::MethodResult<>* result) {
-  wchar_t target[] = L"Shike/AI/Settings";
+  wchar_t target[] = L"Shike/OpenAI/APIKey";
   ai_credentials::Handle(target, call, result);
 }
 

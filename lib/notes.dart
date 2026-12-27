@@ -173,6 +173,7 @@ class NoteBook {
     this.appearance = Appearance.system,
     this.sound = true,
     this.snoozeMinutes = 10,
+    this.aiTypingEnabled = false,
   }) : notes = List.unmodifiable(notes),
        categories = List.unmodifiable(categories);
 
@@ -181,6 +182,7 @@ class NoteBook {
   final Appearance appearance;
   final bool sound;
   final int snoozeMinutes;
+  final bool aiTypingEnabled;
 
   factory NoteBook.empty() => NoteBook(
     notes: const [],
@@ -197,12 +199,14 @@ class NoteBook {
     Appearance? appearance,
     bool? sound,
     int? snoozeMinutes,
+    bool? aiTypingEnabled,
   }) => NoteBook(
     notes: notes ?? this.notes,
     categories: categories ?? this.categories,
     appearance: appearance ?? this.appearance,
     sound: sound ?? this.sound,
     snoozeMinutes: snoozeMinutes ?? this.snoozeMinutes,
+    aiTypingEnabled: aiTypingEnabled ?? this.aiTypingEnabled,
   );
 
   Map<String, Object> toJson() => {
@@ -212,6 +216,7 @@ class NoteBook {
     'appearance': appearance.name,
     'sound': sound,
     'snoozeMinutes': snoozeMinutes,
+    'aiTypingEnabled': aiTypingEnabled,
   };
 
   void _validate() {
@@ -242,6 +247,7 @@ class NoteBook {
       ),
       sound: json['sound'] as bool,
       snoozeMinutes: json['snoozeMinutes'] as int,
+      aiTypingEnabled: json['aiTypingEnabled'] == true,
     ).._validate();
   }
 }
@@ -289,7 +295,8 @@ class NoteStore {
     }
     final restored = _decode(_backup.readAsBytesSync());
     _recovered = true;
-    return restored;
+    // A backup may predate the user's decision to disable cloud processing.
+    return restored.copyWith(aiTypingEnabled: false);
   }
 
   void save(NoteBook book) {

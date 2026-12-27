@@ -4,7 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import 'ai_settings.dart';
 import 'art.dart';
 import 'notes.dart';
-import 'reminders.dart';
+import 'recognition.dart';
+import 'reminders.dart' show desktop;
 
 const _palette = {
   0xFF4775EF: '蓝色',
@@ -143,25 +144,84 @@ Future<NoteCategory?> showCategoryEditor(
   );
 }
 
-Future<({bool sound, int minutes, Appearance appearance})?> showPreferences(
+typedef Preferences = ({
+  bool sound,
+  int minutes,
+  Appearance appearance,
+  bool aiTypingEnabled,
+  AiSettings aiSettings,
+});
+
+Future<Preferences?> showPreferences(
   BuildContext context,
   NoteBook book, {
   required String path,
   required bool trayReady,
   required String? version,
   required VoidCallback onExit,
-  required VoidCallback onConfigureAi,
+  required AiSettings aiSettings,
+  required ReminderRecognizer recognizer,
 }) {
   var appearance = book.appearance;
   var sound = book.sound;
   var minutes = book.snoozeMinutes;
+  var aiTypingEnabled = book.aiTypingEnabled;
+  String? keyChange;
+  String? saveError;
+  bool saving = false;
   final intervals = {1, 5, 10, 15, 30, 60, minutes};
   String? copyStatus;
-  return showDialog<({bool sound, int minutes, Appearance appearance})>(
+  return showDialog<Preferences>(
     context: context,
     barrierDismissible: false,
     builder: (_) => StatefulBuilder(
       builder: (context, setState) {
+        final change = keyChange;
+        final candidate = change == null
+            ? aiSettings
+            : aiSettings.withSavedKey(change);
+        final aiError = candidate.validationError;
+        final removing = change == '';
+        final source = removing
+            ? '保存后移除手动密钥。'
+            : change != null
+            ? '保存到本机 Windows 凭据管理器。'
+            : aiSettings.hasSavedKey
+            ? '使用已保存的密钥。'
+            : aiError == null
+            ? '已检测到 OPENAI_API_KEY。'
+            : '';
+        Future<void> save() async {
+          if (saving) return;
+          if (change != null) {
+            if (!removing && aiError != null) {
+              setState(() => saveError = aiError);
+              return;
+            }
+            setState(() => saving = true);
+            try {
+              await desktop.invokeMethod<void>('writeOpenAiKey', change);
+            } on Exception {
+              if (!context.mounted) return;
+              setState(() {
+                saving = false;
+                saveError = '无法更新 Windows 凭据，请重试。';
+              });
+              return;
+            }
+          }
+          if (!context.mounted) return;
+          Navigator.pop(context, (
+            sound: sound,
+            minutes: minutes,
+            appearance: appearance,
+            aiTypingEnabled: removing && aiError != null
+                ? false
+                : aiTypingEnabled,
+            aiSettings: candidate,
+          ));
+        }
+
         Future<void> copyPath() async {
           try {
             await Clipboard.setData(ClipboardData(text: path));
@@ -171,13 +231,9 @@ Future<({bool sound, int minutes, Appearance appearance})?> showPreferences(
           }
         }
 
-        return _FormDialog(
+        final dialog = _FormDialog(
           title: '设置',
-          onSave: () => Navigator.pop(context, (
-            sound: sound,
-            minutes: minutes,
-            appearance: appearance,
-          )),
+          onSave: save,
           leadingAction: TextButton.icon(
             style: TextButton.styleFrom(foregroundColor: context.warning),
             icon: const Icon(Icons.power_settings_new_rounded, size: 18),
@@ -198,7 +254,95 @@ Future<({bool sound, int minutes, Appearance appearance})?> showPreferences(
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            Divider(height: 24, color: context.line),
+            Row(
+              children: [
+                Icon(Icons.auto_awesome_rounded, size: 17, color: context.blue),
+                const SizedBox(width: 7),
+                const Expanded(child: Text('打字时默认启用 AI', style: _label)),
+                Switch(
+                  key: const ValueKey('aiTypingEnabled'),
+                  value: aiError == null && aiTypingEnabled,
+                  activeTrackColor: context.blue,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onChanged: aiError == null
+                      ? (value) => setState(() => aiTypingEnabled = value)
+                      : null,
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'OpenAI 官方 API · ${aiSettings.model}',
+                    style: TextStyle(fontSize: 13, color: context.muted),
+                  ),
+                ),
+                if (aiError == null && change == null)
+                  TextButton(
+                    onPressed: () =>
+                        _testRecognition(context, aiSettings, recognizer),
+                    child: const Text('测试识别'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('openAiKey'),
+                    obscureText: true,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    enableIMEPersonalizedLearning: false,
+                    autofillHints: null,
+                    enabled: !removing && !saving,
+                    style: TextStyle(color: context.ink, fontSize: 14),
+                    decoration: InputDecoration(
+                      hintText: aiSettings.hasSavedKey
+                          ? '已设置，留空保留原密钥'
+                          : '输入 OpenAI API 密钥',
+                      prefixIcon: const Icon(Icons.key_rounded, size: 18),
+                      isDense: true,
+                      filled: true,
+                      fillColor: context.field,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    onChanged: (value) => setState(() {
+                      keyChange = value.trim().isEmpty ? null : value.trim();
+                      saveError = null;
+                    }),
+                  ),
+                ),
+                if (aiSettings.hasSavedKey && (change == null || removing))
+                  TextButton(
+                    onPressed: () => setState(() {
+                      keyChange = removing ? null : '';
+                      saveError = null;
+                    }),
+                    child: Text(removing ? '撤回移除' : '移除'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              saveError ??
+                  (aiError == null
+                      ? '$source${removing ? '将使用 OPENAI_API_KEY。' : ''}打字 AI 和录音会向 OpenAI 发送本轮输入和对话。'
+                      : '$source$aiError'),
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.5,
+                color: aiError == null && saveError == null
+                    ? context.muted
+                    : context.warning,
+              ),
+            ),
+            Divider(height: 24, color: context.line),
             Row(
               children: [
                 const Expanded(child: Text('外观', style: _label)),
@@ -269,18 +413,6 @@ Future<({bool sound, int minutes, Appearance appearance})?> showPreferences(
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Icon(Icons.auto_awesome_rounded, size: 17, color: context.blue),
-                const SizedBox(width: 7),
-                const Expanded(child: Text('AI 智能提醒', style: _label)),
-                TextButton(
-                  onPressed: onConfigureAi,
-                  child: const Text('配置 AI 服务'),
-                ),
-              ],
-            ),
             Divider(height: 24, color: context.line),
             Row(
               children: [
@@ -335,182 +467,116 @@ Future<({bool sound, int minutes, Appearance appearance})?> showPreferences(
             ),
           ],
         );
+        return PopScope(
+          canPop: !saving,
+          child: AbsorbPointer(absorbing: saving, child: dialog),
+        );
       },
     ),
   );
 }
 
-Future<AiSettings?> showAiPreferences(
+// Use the same recognizer as the quick entry bar, without saving a note or
+// starting the microphone. Closing the dialog cancels the next request too.
+Future<void> _testRecognition(
   BuildContext context,
-  AiSettings current,
-) => showDialog<AiSettings>(
-  context: context,
-  barrierDismissible: false,
-  builder: (_) => _AiPreferences(current),
-);
+  AiSettings settings,
+  ReminderRecognizer recognizer,
+) async {
+  var running = false;
+  var closed = false;
+  String? result;
+  const sample = '明天下午三点提醒我开会';
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => StatefulBuilder(
+      builder: (context, setState) {
+        Future<void> run() async {
+          if (running) return;
+          setState(() => running = true);
+          final now = DateTime.now();
+          final report = <String>[];
+          for (final audio in [false, true]) {
+            if (closed || !context.mounted) return;
+            final label = audio ? '语音' : '文字';
+            try {
+              final Recognition item;
+              if (audio) {
+                final clip = await rootBundle.load(
+                  'assets/reminder_sample.wav',
+                );
+                if (closed || !context.mounted) return;
+                item = await recognizer.recognizeAudio(
+                  settings,
+                  const [],
+                  Uint8List.sublistView(clip),
+                  now,
+                );
+              } else {
+                item = await recognizer.recognize(
+                  settings.withEnabled(true),
+                  const [sample],
+                  now,
+                );
+              }
+              final expected = audio
+                  ? DateTime(now.year, now.month, now.day + 2, 9, 30)
+                  : DateTime(now.year, now.month, now.day + 1, 15);
+              final ok =
+                  item.question == null &&
+                  item.title.contains(audio ? '快递' : '开会') &&
+                  item.repeat == RepeatRule.once &&
+                  item.reminder == expected &&
+                  (!audio || item.transcript.contains('快递'));
+              report.add(
+                ok
+                    ? (audio ? '语音通过 · 后天 09:30 取快递' : '文字通过 · 明天 15:00 开会')
+                    : '$label已返回，识别结果与样例不符。',
+              );
+            } on RecognitionException catch (error) {
+              report.add('$label失败 · ${error.message}');
+              if (!audio && const {401, 403, 429}.contains(error.statusCode)) {
+                report.add('语音未发送。');
+                break;
+              }
+            } catch (_) {
+              report.add('$label测试未完成，请检查安装包。');
+            }
+          }
+          if (!closed && context.mounted) {
+            setState(() {
+              running = false;
+              result = report.join('\n');
+            });
+          }
+        }
 
-class _AiPreferences extends StatefulWidget {
-  const _AiPreferences(this.current);
-  final AiSettings current;
-
-  @override
-  State<_AiPreferences> createState() => _AiPreferencesState();
-}
-
-class _AiPreferencesState extends State<_AiPreferences> {
-  late var _address = widget.current.baseUrl;
-  late var _model = widget.current.model;
-  late var _audioModel = widget.current.audioModel;
-  late var _enabled = widget.current.enabled || widget.current.apiKey.isEmpty;
-  late var _allowHttp = widget.current.allowInsecureHttp;
-  final _key = TextEditingController();
-  bool _saving = false;
-  bool _clear = false;
-  String? _error;
-
-  bool get _sameAddress =>
-      AiSettings.normalizeUrl(_address) == widget.current.baseUrl;
-
-  @override
-  void dispose() {
-    _key.dispose();
-    super.dispose();
-  }
-
-  Future<void> _save({bool clear = false}) async {
-    if (_saving) return;
-    final key = _key.text.trim();
-    final settings = clear
-        ? AiSettings.empty
-        : AiSettings(
-            baseUrl: AiSettings.normalizeUrl(_address),
-            model: _model.trim(),
-            audioModel: _audioModel.trim(),
-            apiKey: key.isEmpty && _sameAddress ? widget.current.apiKey : key,
-            enabled: _enabled,
-            allowInsecureHttp: AiSettings.needsConsent(_address) && _allowHttp,
-          );
-    if (!clear && settings.validationError != null) {
-      setState(() => _error = settings.validationError);
-      return;
-    }
-    setState(() => _saving = true);
-    try {
-      await desktop.invokeMethod<void>(
-        'writeAiSettings',
-        clear ? '' : settings.encode(),
-      );
-      if (mounted) Navigator.pop(context, settings);
-    } on Exception {
-      if (!mounted) return;
-      setState(() {
-        _saving = false;
-        _error = '无法更新 Windows 凭据，请检查凭据管理器后重试。';
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final hasKey = widget.current.apiKey.isNotEmpty;
-    final detail = TextStyle(fontSize: 13, color: context.muted, height: 1.5);
-    InputDecoration decoration(String label, String hint) => InputDecoration(
-      labelText: label,
-      hintText: hint,
-      hintStyle: detail,
-      floatingLabelBehavior: FloatingLabelBehavior.always,
-      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-      filled: true,
-      fillColor: context.field,
-    );
-    return PopScope(
-      canPop: !_saving,
-      child: _FormDialog(
-        title: 'AI 智能提醒',
-        onSave: _save,
-        saving: _saving,
-        error: _error,
-        leadingAction: hasKey
-            ? TextButton(
-                style: TextButton.styleFrom(foregroundColor: context.warning),
-                onPressed: _saving
-                    ? null
-                    : () => _clear
-                          ? _save(clear: true)
-                          : setState(() => _clear = true),
-                child: Text(_clear ? '确认清除' : '清除配置'),
-              )
-            : null,
-        children: [
-          Row(
-            children: [
-              const Expanded(child: Text('打字时默认启用 AI', style: _label)),
-              Switch(
-                value: _enabled,
-                activeTrackColor: context.blue,
-                onChanged: (value) => setState(() => _enabled = value),
-              ),
-            ],
-          ),
-          Text(
-            '麦克风始终使用 Gemini。结束录音后，音频会发到下方服务及其上游。AI 识别会附带本次对话和当前时间。时间明确时自动保存，可撤销。',
-            style: detail,
-          ),
-          const SizedBox(height: 21),
-          TextFormField(
-            initialValue: _address,
-            decoration: decoration('中转服务地址', 'https://example.com/v1'),
-            onChanged: (value) => setState(() {
-              _address = value;
-              _allowHttp = false;
-              _error = null;
-              _key.clear();
-            }),
-          ),
-          if (AiSettings.needsConsent(_address))
-            CheckboxListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: _allowHttp,
-              onChanged: (value) => setState(() => _allowHttp = value == true),
-              title: Text(
-                '我了解 HTTP 会明文传输密钥、音频和提醒内容，仍允许此地址',
-                style: detail.copyWith(color: context.warning),
-              ),
-            ),
-          const SizedBox(height: 18),
-          TextFormField(
-            initialValue: _model,
-            decoration: decoration('文字模型（OpenAI 兼容）', AiSettings.empty.model),
-            onChanged: (value) => _model = value,
-          ),
-          const SizedBox(height: 18),
-          TextFormField(
-            initialValue: _audioModel,
-            decoration: decoration(
-              '语音模型（Gemini 原生接口）',
-              AiSettings.defaultAudioModel,
-            ),
-            onChanged: (value) => _audioModel = value,
-          ),
-          const SizedBox(height: 18),
-          TextField(
-            controller: _key,
-            obscureText: true,
-            enableSuggestions: false,
-            autocorrect: false,
-            decoration: decoration(
-              'API Key',
-              hasKey && _sameAddress ? '已保存，留空沿用原密钥' : '请输入该服务的密钥',
+        return AlertDialog(
+          title: const Text('测试识别'),
+          content: SizedBox(
+            width: 350,
+            child: Text(
+              result ??
+                  (running
+                      ? '正在测试文字和语音识别…'
+                      : '将向 OpenAI 发送两条样例，可能产生 API 费用。不会开启麦克风或保存事项。\n\n文字「$sample」\n合成录音「后天上午九点半提醒我去取快递」'),
             ),
           ),
-          const SizedBox(height: 10),
-          Text('配置单独保存在本机 Windows 凭据管理器中。', style: detail),
-        ],
-      ),
-    );
-  }
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(result == null ? '取消' : '完成'),
+            ),
+            if (!running && result == null)
+              FilledButton(onPressed: run, child: const Text('开始测试')),
+          ],
+        );
+      },
+    ),
+  );
+  closed = true;
+  if (running) recognizer.cancel();
 }
 
 class _FormDialog extends StatelessWidget {
@@ -519,16 +585,12 @@ class _FormDialog extends StatelessWidget {
     required this.children,
     required this.onSave,
     this.leadingAction,
-    this.saving = false,
-    this.error,
   });
 
   final String title;
   final List<Widget> children;
   final VoidCallback onSave;
   final Widget? leadingAction;
-  final bool saving;
-  final String? error;
 
   @override
   Widget build(BuildContext context) {
@@ -564,7 +626,7 @@ class _FormDialog extends StatelessWidget {
                       color: context.muted,
                       size: 21,
                     ),
-                    onPressed: saving ? null : close,
+                    onPressed: close,
                   ),
                 ],
               ),
@@ -577,14 +639,6 @@ class _FormDialog extends StatelessWidget {
                   ),
                 ),
               ),
-              if (error != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: Text(
-                    error!,
-                    style: TextStyle(fontSize: 13, color: context.warning),
-                  ),
-                ),
               const SizedBox(height: 18),
               Row(
                 children: [
@@ -592,12 +646,12 @@ class _FormDialog extends StatelessWidget {
                   const Spacer(),
                   TextButton(
                     style: TextButton.styleFrom(foregroundColor: context.muted),
-                    onPressed: saving ? null : close,
+                    onPressed: close,
                     child: const Text('取消'),
                   ),
                   const SizedBox(width: 8),
                   FilledButton(
-                    onPressed: saving ? null : onSave,
+                    onPressed: onSave,
                     style: FilledButton.styleFrom(
                       backgroundColor: context.blue,
                       foregroundColor: context.scheme.onPrimary,

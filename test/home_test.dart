@@ -4,16 +4,20 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shike/ai_settings.dart';
 import 'package:shike/main.dart';
 import 'package:shike/notes.dart';
 import 'package:shike/recognition.dart';
 import 'package:shike/reminders.dart';
 import 'package:shike/speech.dart';
 
+const _noKey = AiSettings.forTesting(apiKey: '');
+
 Future<NoteStore> openApp(
   WidgetTester tester, {
   bool compact = false,
   NoteBook? book,
+  AiSettings aiSettings = _noKey,
   ReminderRecognizer? recognizer,
   SpeechInput? speech,
   Future<Object?> Function(MethodCall)? host,
@@ -46,7 +50,12 @@ Future<NoteStore> openApp(
   );
   addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
   await tester.pumpWidget(
-    ShikeApp(store: store, recognizer: recognizer, speech: speech),
+    ShikeApp(
+      store: store,
+      aiSettings: aiSettings,
+      recognizer: recognizer,
+      speech: speech,
+    ),
   );
   await tester.pumpAndSettle();
   return store;
@@ -94,7 +103,7 @@ void main() {
     expect(store.load().appearance, Appearance.dark);
     expect(brightness(), Brightness.dark);
     await tester.pumpWidget(const SizedBox());
-    await tester.pumpWidget(ShikeApp(store: store));
+    await tester.pumpWidget(ShikeApp(store: store, aiSettings: _noKey));
     await tester.pumpAndSettle();
     expect(brightness(), Brightness.dark);
     await tap(tester, find.text('设置'));
@@ -217,7 +226,7 @@ void main() {
     await tap(tester, find.text('保存'));
     expect(store.load().notes.single.title, '寄快递');
     await tester.pumpWidget(const SizedBox());
-    await tester.pumpWidget(ShikeApp(store: store));
+    await tester.pumpWidget(ShikeApp(store: store, aiSettings: _noKey));
     await tester.pumpAndSettle();
     expect(find.text('寄快递'), findsOneWidget);
   });
@@ -240,7 +249,7 @@ void main() {
     await tap(tester, find.text('删除'));
     expect(store.load().notes.single.categoryId, isNull);
     await tap(tester, find.text('设置'));
-    await tap(tester, find.byType(Switch));
+    await tap(tester, find.byType(Switch).last);
     await tap(tester, find.text('10 分钟'));
     await tap(tester, find.text('15 分钟'));
     await tap(tester, find.text('保存'));
@@ -420,7 +429,6 @@ void main() {
       tester,
       book: NoteBook.empty().copyWith(notes: [note], sound: false),
       host: (call) async {
-        if (call.method == 'readAiSettings') return '';
         if (call.method == 'syncReminders') schedules.add(call.arguments);
         if (call.method == 'alert') alerts.add(call.arguments);
         return true;
@@ -466,7 +474,6 @@ void main() {
       tester,
       book: NoteBook.empty().copyWith(notes: [note]),
       host: (call) {
-        if (call.method == 'readAiSettings') return Future.value('');
         expect(call.method, 'syncReminders');
         final response = Completer<bool>();
         responses.add(response);
@@ -501,9 +508,7 @@ void main() {
     await openApp(
       tester,
       book: NoteBook.empty().copyWith(notes: [note]),
-      host: (call) async => call.method == 'readAiSettings'
-          ? ''
-          : call.method == 'syncReminders' && available,
+      host: (call) async => call.method == 'syncReminders' && available,
     );
     expect(find.text('到点提醒'), findsOneWidget);
     await tap(tester, find.byTooltip('关闭本次提醒，保留待办'));
@@ -520,7 +525,6 @@ void main() {
     final store = await openApp(
       tester,
       host: (call) async {
-        if (call.method == 'readAiSettings') return '';
         if (call.method == 'syncReminders') schedules.add(call.arguments);
         return true;
       },

@@ -107,11 +107,27 @@ void main() {
     test('首次启动仅创建默认分类，未修改时不写文件', () {
       final blank = store.load();
       expect(blank.notes, isEmpty);
+      expect(blank.aiTypingEnabled, isFalse);
       expect(blank.categories.map((c) => c.name), ['工作', '生活', '学习']);
       expect(blank.sound, isTrue);
       expect(blank.snoozeMinutes, 10);
       expect(store.file.existsSync(), isFalse);
       expect(() => blank.categories.clear(), throwsUnsupportedError);
+    });
+
+    test('仅明确开启后启用打字识别，旧数据或恢复备份时保持关闭', () {
+      final legacy = book.toJson()..remove('aiTypingEnabled');
+      expect(NoteBook.fromJson(legacy).aiTypingEnabled, isFalse);
+      legacy['aiTypingEnabled'] = 'true';
+      expect(NoteBook.fromJson(legacy).aiTypingEnabled, isFalse);
+      store.save(book.copyWith(aiTypingEnabled: true));
+      final enabled = store.load();
+      expect(enabled.aiTypingEnabled, isTrue);
+      expect(enabled.copyWith(sound: true).aiTypingEnabled, isTrue);
+      store.save(enabled.copyWith(aiTypingEnabled: false));
+      store.file.writeAsStringSync('损坏');
+      expect(store.load().aiTypingEnabled, isFalse);
+      expect(store.recoveredFromBackup, isTrue);
     });
 
     test('重启后完整还原分类、置顶、正文、设置与稍后提醒，错过的提醒立即生效', () {

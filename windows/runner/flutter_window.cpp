@@ -120,8 +120,8 @@ void FlutterWindow::RegisterDesktopChannel() {
              std::unique_ptr<flutter::MethodResult<>> result) {
         if (call.method_name() == "version") {
           result->Success(EncodableValue(std::string(FLUTTER_VERSION)));
-        } else if (call.method_name() == "readAiSettings" ||
-                   call.method_name() == "writeAiSettings") {
+        } else if (call.method_name() == "readOpenAiKey" ||
+                   call.method_name() == "writeOpenAiKey") {
           shike::HandleAiCredentials(call, result.get());
         } else if (call.method_name() == "appearance") {
           const auto* mode = std::get_if<std::string>(call.arguments());

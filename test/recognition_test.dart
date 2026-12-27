@@ -20,24 +20,56 @@ void main() {
     'time': '15:00',
   };
   const milk = {'action': 'create_note', 'title': '买牛奶', 'body': ''};
+  const fields = {
+    'action',
+    'title',
+    'body',
+    'repeat',
+    'time',
+    'date',
+    'afterMinutes',
+    'weekday',
+    'missing',
+    'transcript',
+  };
+  // One second of synthetic 16 kHz mono PCM16, without opening a microphone.
+  final wav = Uint8List(44 + 32000)
+    ..setAll(0, 'RIFF'.codeUnits)
+    ..setAll(4, [36, 125, 0, 0])
+    ..setAll(8, 'WAVEfmt '.codeUnits)
+    ..setAll(16, [16, 0, 0, 0, 1, 0, 1, 0])
+    ..setAll(24, [128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0])
+    ..setAll(36, 'data'.codeUnits)
+    ..setAll(40, [0, 125, 0, 0])
+    ..fillRange(44, 32044, 1);
   late HttpServer server;
   late AiSettings settings;
-  late Future<void> Function(HttpRequest request, String body) handle;
+  late Future<void> Function(HttpResponse response) handle;
+  late HttpRequest lastRequest;
+  late Map<String, dynamic> payload;
   var requests = 0;
+  final failure = throwsA(isA<RecognitionException>());
 
   setUp(() async {
     requests = 0;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    settings = AiSettings(
-      baseUrl: 'http://127.0.0.1:${server.port}/relay/v1',
-      model: 'deepseek-v4.1-flash',
+    settings = AiSettings.forTesting(
+      port: server.port,
       apiKey: 'test-placeholder',
+      enabled: true,
     );
+    handle = (_) async => fail('不应发送识别请求');
     server.listen((request) async {
       requests++;
-      final body = await utf8.decoder.bind(request).join();
-      await handle(request, body);
-      await request.response.close();
+      lastRequest = request;
+      try {
+        final body = await utf8.decoder.bind(request).join();
+        payload = jsonDecode(body) as Map<String, dynamic>;
+        request.response.headers.contentType = ContentType.json;
+        await handle(request.response);
+      } finally {
+        await request.response.close();
+      }
     });
   });
   tearDown(() async {
@@ -45,34 +77,106 @@ void main() {
     await server.close(force: true);
   });
 
-  void respond(HttpRequest request, Object reply, {String finish = 'stop'}) {
-    request.response.headers.contentType = ContentType.json;
-    request.response.write(
-      jsonEncode({
-        'choices': [
-          {
-            'finish_reason': finish,
-            'message': {'content': jsonEncode(reply)},
-          },
-        ],
-      }),
-    );
+  // Strict schemas require nulls for all unused properties.
+  Map<String, Object?> filled(Map<String, Object?> reply) => {
+    for (final key in fields) key: null,
+    ...reply,
+  };
+
+  Map<String, Object?> message(String text) => {
+    'type': 'message',
+    'role': 'assistant',
+    'status': 'completed',
+    'content': [
+      {'type': 'output_text', 'text': text},
+    ],
+  };
+
+  Map<String, Object?> responseWith(List<Object> output) => {
+    'status': 'completed',
+    'output': output,
+  };
+
+  void respond(Map<String, Object?> reply) {
+    handle = (response) async {
+      response.write(
+        jsonEncode(responseWith([message(jsonEncode(filled(reply)))])),
+      );
+    };
   }
 
   Future<Recognition> recognize(
     List<String> inputs,
-    Object reply, {
-    String finish = 'stop',
-    void Function(HttpRequest, Map)? check,
-  }) {
-    handle = (request, body) async {
-      check?.call(request, jsonDecode(body) as Map);
-      respond(request, reply, finish: finish);
-    };
+    Map<String, Object?> reply,
+  ) {
+    respond(reply);
     return recognizer.recognize(settings, inputs, now);
   }
 
-  test('通过兼容接口只发送本次输入，追问后补充时间并跨年', () async {
+  Future<Recognition> audio(
+    Map<String, Object?> reply, {
+    List<String> prior = const [],
+    AiSettings? config,
+  }) {
+    respond(reply);
+    return recognizer.recognizeAudio(config ?? settings, prior, wav, now);
+  }
+
+  void checkRequest(List<String> inputs, {bool voice = false}) {
+    expect(lastRequest.method, 'POST');
+    expect(
+      lastRequest.requestedUri,
+      Uri.parse('${settings.baseUrl}/responses'),
+    );
+    expect(lastRequest.headers.contentType?.mimeType, 'application/json');
+    expect(
+      lastRequest.headers.value(HttpHeaders.authorizationHeader),
+      'Bearer ${settings.apiKey}',
+    );
+    expect(lastRequest.headers.value('x-goog-api-key'), isNull);
+    expect(jsonEncode(payload), isNot(contains(settings.apiKey)));
+    expect(payload['model'], 'gpt-6.3-astra');
+    expect(payload['store'], isFalse);
+    expect(payload['stream'], isFalse);
+    expect(payload['instructions'], contains(now.toIso8601String()));
+    expect(payload['input'], [
+      {
+        'role': 'user',
+        'content': [
+          {'type': 'input_text', 'text': jsonEncode(inputs)},
+          if (voice)
+            {
+              'type': 'input_audio',
+              'audio_url': 'data:audio/wav;base64,${base64Encode(wav)}',
+            },
+        ],
+      },
+    ]);
+    final format = payload['text']['format'] as Map;
+    expect(format['type'], 'json_schema');
+    expect(format['name'], isNotEmpty);
+    expect(format['strict'], isTrue);
+    final schema = format['schema'] as Map;
+    expect(schema['type'], 'object');
+    expect(schema['additionalProperties'], isFalse);
+    expect(schema['required'], unorderedEquals(fields));
+    expect((schema['properties'] as Map).keys, unorderedEquals(fields));
+  }
+
+  test('默认地址固定为官方接口，切换文字识别不影响模型和测试地址', () {
+    const direct = AiSettings.forTesting(apiKey: 'test-placeholder');
+    expect(direct.baseUrl, 'https://api.openai.com/v1');
+    expect(direct.model, 'gpt-6.3-astra');
+    expect(direct.enabled, isFalse);
+    final disabled = settings.withEnabled(false);
+    expect(disabled.enabled, isFalse);
+    expect(disabled.model, direct.model);
+    expect(disabled.baseUrl, 'http://127.0.0.1:${server.port}/v1');
+    expect(disabled.apiKey, settings.apiKey);
+    expect(requests, 0);
+  });
+
+  test('文字使用 Responses 严格结构，只发送当前对话，追问后补充时间并跨年', () async {
     const initial = '明天提醒我开会，记得带电脑';
     final ask = await recognize(
       [initial],
@@ -81,30 +185,15 @@ void main() {
     expect(ask.question, isNotEmpty);
     expect(ask.reminder, isNull);
     const inputs = [initial, '下午三点'];
-    final item = await recognize(
-      inputs,
-      meeting,
-      check: (request, payload) {
-        expect(request.method, 'POST');
-        expect(request.uri.path, '/relay/v1/chat/completions');
-        expect(
-          request.headers.value(HttpHeaders.authorizationHeader),
-          'Bearer ${settings.apiKey}',
-        );
-        expect(payload['model'], settings.model);
-        expect(payload['response_format'], {'type': 'json_object'});
-        expect(jsonEncode(payload), isNot(contains(settings.apiKey)));
-        final messages = payload['messages'] as List;
-        expect(messages, hasLength(2));
-        expect(messages.first['content'], contains(now.toIso8601String()));
-        expect(jsonDecode(messages.last['content'] as String), inputs);
-      },
-    );
+    final item = await recognize(inputs, meeting);
+    checkRequest(inputs);
     expect(item.question, isNull);
     expect(item.title, '开会');
     expect(item.body, '带电脑');
+    expect(item.transcript, isEmpty);
     expect(item.reminder, DateTime(2027, 1, 1, 15));
     expect(item.repeat, RepeatRule.once);
+    expect(requests, 2);
   });
 
   test('相对时间保留秒，普通待办不设置提醒', () async {
@@ -214,224 +303,13 @@ void main() {
     }
   });
 
-  test('拒绝非新建操作、批量结果和被截断的输出', () async {
-    final failure = throwsA(isA<RecognitionException>());
-    for (final reply in [
-      {'action': 'delete'},
-      [meeting, milk],
-      {'action': 'create_note', 'title': 1},
-      {...milk, 'need_clarification': true},
-      {...milk, 'title': '超长内容' * 30000},
-    ]) {
-      await expectLater(recognize(['买牛奶'], reply), failure);
-    }
-    await expectLater(recognize(['买牛奶'], milk, finish: 'length'), failure);
-  });
-
-  test('未启用或配置无效的请求不发出', () async {
-    for (final invalid in [
-      AiSettings(
-        baseUrl: settings.baseUrl,
-        model: settings.model,
-        apiKey: settings.apiKey,
-        enabled: false,
-      ),
-      AiSettings(baseUrl: settings.baseUrl, model: '', apiKey: settings.apiKey),
-    ]) {
-      await expectLater(
-        recognizer.recognize(invalid, ['开会'], now),
-        throwsA(isA<RecognitionException>()),
-      );
-    }
-    expect(requests, 0);
-  });
-
-  test('不跟随中转重定向，错误信息不回显服务器响应或密钥', () async {
-    for (final status in [303, 401, 429]) {
-      handle = (request, _) async {
-        request.response.statusCode = status;
-        request.response.headers.set(
-          HttpHeaders.locationHeader,
-          '${settings.baseUrl}/redirect',
-        );
-        request.response.write(settings.apiKey);
-      };
-      await expectLater(
-        recognizer.recognize(settings, ['买牛奶'], now),
-        throwsA(
-          isA<RecognitionException>().having(
-            (e) => e.message,
-            'message',
-            isNot(contains(settings.apiKey)),
-          ),
-        ),
-      );
-    }
-    expect(requests, 3);
-  });
-
-  test('中转明确不支持 JSON 模式时仅重试一次，仍校验输出', () async {
-    for (final valid in [true, false]) {
-      handle = (request, body) async {
-        final payload = jsonDecode(body) as Map;
-        if (requests.isOdd) {
-          expect(payload.containsKey('response_format'), isTrue);
-          request.response.statusCode = 400;
-          request.response.write(
-            jsonEncode({
-              'error': {
-                'param': 'response_format',
-                'code': 'unsupported_parameter',
-              },
-            }),
-          );
-        } else {
-          expect(payload.containsKey('response_format'), isFalse);
-          expect(payload['messages'].first['content'], contains('JSON'));
-          respond(request, valid ? milk : {'action': 'delete'});
-        }
-      };
-      final result = recognizer.recognize(settings, ['买牛奶'], now);
-      if (valid) {
-        expect((await result).title, '买牛奶');
-      } else {
-        await expectLater(result, throwsA(isA<RecognitionException>()));
-      }
-    }
-    expect(requests, 4);
-  });
-
-  test('其他请求错误不自动重发，JSON 模式降级仅尝试一次', () async {
-    for (final (status, reason, expected) in [
-      (400, 'unsupported parameter: model', 1),
-      (400, 'invalid response_format', 1),
-      (403, 'response_format is not supported', 1),
-      (400, 'response_format is not supported', 2),
-    ]) {
-      requests = 0;
-      handle = (request, _) async {
-        request.response.statusCode = status;
-        request.response.write(reason);
-      };
-      await expectLater(
-        recognizer.recognize(settings, ['买牛奶'], now),
-        throwsA(isA<RecognitionException>()),
-      );
-      expect(requests, expected);
-    }
-  });
-
-  test('可取消等待中的识别，下一次请求不受影响', () async {
-    final connected = Completer<void>();
-    final release = Completer<void>();
-    handle = (request, _) async {
-      connected.complete();
-      await release.future;
-    };
-    final cancelled = expectLater(
-      recognizer.recognize(settings, ['开会'], now),
-      throwsA(isA<RecognitionException>()),
-    );
-    await connected.future;
-    recognizer.cancel();
-    release.complete();
-    final note = await recognize(['买牛奶'], milk);
-    await cancelled;
-    expect(note.title, '买牛奶');
-  });
-
-  test('旧配置沿用文字服务，语音使用同一中转和原生模型路径', () {
-    final old = jsonDecode(settings.encode()) as Map;
-    old.remove('audioModel');
-    final upgraded = AiSettings.decode(jsonEncode(old));
-    expect(upgraded.model, settings.model);
-    expect(upgraded.audioModel, 'DM Gemini-3.6-flash');
-    expect(
-      upgraded.audioUri.toString(),
-      'http://127.0.0.1:${server.port}/relay/v1beta/models/DM%20Gemini-3.6-flash:streamGenerateContent?alt=sse',
-    );
-    final custom = AiSettings.decode(
-      jsonEncode({...old, 'audioModel': '语音 Gemini'}),
-    );
-    expect(AiSettings.decode(custom.encode()).audioModel, '语音 Gemini');
-    for (final invalid in ['../redirect', '', 'models/x', '?key=x', 1]) {
-      expect(
-        () => AiSettings.decode(jsonEncode({...old, 'audioModel': invalid})),
-        throwsFormatException,
-      );
-    }
-  });
-
-  final wav = Uint8List.fromList([82, 73, 70, 70, ...List.filled(52, 0), 1, 2]);
-  Map<String, dynamic> chunk(String content, {String? finish}) => {
-    'candidates': [
-      {
-        'index': 0,
-        'finishReason': ?finish,
-        'content': {
-          'parts': [
-            {'text': '只供推理，不能写入', 'thought': true},
-            {'text': content},
-          ],
-        },
-      },
-    ],
-  };
-  String eventLine(Object item) => 'data: ${jsonEncode(item)}\r\n\r\n';
-  Future<Recognition> audio(
-    String reply, {
-    List<String> prior = const [],
-    void Function(HttpRequest, Map)? check,
-    AiSettings? config,
-  }) {
-    handle = (req, body) async {
-      check?.call(req, jsonDecode(body) as Map);
-      req.response.headers.contentType = ContentType(
-        'text',
-        'event-stream',
-        charset: 'utf-8',
-      );
-      req.response.add(utf8.encode(reply));
-    };
-    return recognizer.recognizeAudio(config ?? settings, prior, wav, now);
-  }
-
-  test('Gemini 只上传一段 WAV，文字开关关闭也能识别，思考部分不入库', () async {
-    final config = AiSettings(
-      baseUrl: settings.baseUrl,
-      apiKey: settings.apiKey,
-      model: settings.model,
-      enabled: false,
-    );
+  test('文字识别关闭时，麦克风仍能用同一模型提交一段 WAV', () async {
     const source = '明天下午三点开会，带电脑';
-    final reply = jsonEncode({...meeting, 'transcript': source});
-    final stream = [
-      ': keepalive\n\n',
-      eventLine(chunk(reply.substring(0, 15))),
-      eventLine(chunk(reply.substring(15), finish: 'STOP')),
-      eventLine({'usageMetadata': {}}),
-    ].join();
-    final item = await audio(
-      stream,
-      config: config,
-      check: (request, data) {
-        expect(request.requestedUri, settings.audioUri);
-        expect(request.headers.value('x-goog-api-key'), settings.apiKey);
-        expect(request.headers.value(HttpHeaders.authorizationHeader), isNull);
-        expect(jsonEncode(data), isNot(contains(settings.apiKey)));
-        final parts = data['contents'].single['parts'] as List;
-        expect(parts, hasLength(2));
-        expect(parts.first['text'], contains(now.toIso8601String()));
-        expect(parts.last['inlineData'], {
-          'mimeType': 'audio/wav',
-          'data': base64Encode(wav),
-        });
-        expect(
-          data['generationConfig']['responseMimeType'],
-          'application/json',
-        );
-      },
-    );
+    final item = await audio({
+      ...meeting,
+      'transcript': source,
+    }, config: settings.withEnabled(false));
+    checkRequest([], voice: true);
     expect(item.transcript, source);
     expect(item.title, '开会');
     expect(item.reminder, DateTime(2027, 1, 1, 15));
@@ -440,32 +318,24 @@ void main() {
 
   test('语音追问只携带前文转写，补充回答保留日期和事项', () async {
     const first = '明天提醒我给客户打电话';
-    final ask = await audio(
-      jsonEncode(
-        chunk(
-          jsonEncode({'action': 'ask', 'missing': 'time', 'transcript': first}),
-          finish: 'STOP',
-        ),
-      ),
-    );
+    final ask = await audio({
+      'action': 'ask',
+      'missing': 'time',
+      'transcript': first,
+    });
     expect(ask.question, isNotEmpty);
     expect(ask.reminder, isNull);
-    final reply = jsonEncode({
-      ...meeting,
-      'title': '给客户打电话',
-      'body': '',
-      'time': '14:30',
-      'transcript': '下午两点半',
-    });
     final item = await audio(
-      eventLine(chunk(reply, finish: 'STOP')),
-      prior: [ask.transcript],
-      check: (req, data) {
-        final parts = data['contents'].single['parts'] as List;
-        expect(parts.first['text'], contains(jsonEncode([first])));
-        expect(parts, hasLength(2));
+      {
+        ...meeting,
+        'title': '给客户打电话',
+        'body': '',
+        'time': '14:30',
+        'transcript': '下午两点半',
       },
+      prior: [ask.transcript],
     );
+    checkRequest([first], voice: true);
     expect(item.transcript, '下午两点半');
     expect(item.title, '给客户打电话');
     expect(item.reminder, DateTime(2027, 1, 1, 14, 30));
@@ -478,204 +348,259 @@ void main() {
       {...milk, 'transcript': '明天提醒我买牛奶'},
       {...meeting, 'transcript': '每天下午三点提醒我开会'},
     ]) {
-      final result = await audio(
-        eventLine(chunk(jsonEncode(data), finish: 'STOP')),
-      );
+      final result = await audio(data);
       expect(result.question, isNotNull);
       expect(result.reminder, isNull);
+      expect(result.transcript, data['transcript']);
     }
-    final daily = await audio(
-      eventLine(
-        chunk(
-          jsonEncode({
-            ...meeting,
-            'repeat': 'daily',
-            'date': null,
-            'time': '22:40',
-            'transcript': '每天晚上十点四十分提醒我开会',
-          }),
-          finish: 'STOP',
-        ),
-      ),
-    );
+    final daily = await audio({
+      ...meeting,
+      'repeat': 'daily',
+      'date': null,
+      'time': '22:40',
+      'transcript': '每天晚上十点四十分提醒我开会',
+    });
     expect(daily.repeat, RepeatRule.daily);
     expect(daily.reminder, DateTime(2026, 12, 31, 22, 40));
   });
 
-  test('语音无声、截断、错误、多个候选或缺少原文时禁止写入', () async {
-    final content = jsonEncode({...milk, 'transcript': '买牛奶'});
-    final valid = eventLine(chunk(content, finish: 'STOP'));
-    for (final raw in [
-      eventLine(chunk('{"action":"no_audio"}', finish: 'STOP')),
-      eventLine(chunk(jsonEncode(milk), finish: 'STOP')),
-      eventLine(chunk(content)),
-      eventLine(chunk(content, finish: 'MAX_TOKENS')),
-      eventLine(chunk(content, finish: 'SAFETY')),
-      eventLine({
-        'candidates': [{}, {}],
-      }),
-      eventLine({
-        'error': {'message': settings.apiKey},
-      }),
-      valid +
-          eventLine({
-            'error': {'message': '截断'},
-          }),
-      '$valid$valid',
-      'data: [DONE]\n\n',
-    ]) {
-      await expectLater(
-        audio(raw),
-        throwsA(
-          isA<RecognitionException>().having(
-            (e) => e.message,
-            'message',
-            isNot(contains(settings.apiKey)),
-          ),
+  test('拒绝无声录音、缺少有效转写或文字响应伪造的语音原文', () async {
+    await expectLater(
+      audio({'action': 'no_audio'}, prior: ['明天下午三点开会']),
+      throwsA(
+        isA<RecognitionException>().having(
+          (e) => e.message,
+          'message',
+          contains('没有听清'),
         ),
+      ),
+    );
+    for (final transcript in [null, '  ', 123]) {
+      await expectLater(audio({...milk, 'transcript': transcript}), failure);
+    }
+    await expectLater(
+      recognize(['买牛奶'], {...milk, 'transcript': '买牛奶'}),
+      failure,
+    );
+  });
+
+  test('禁用文字、无效密钥、空输入和越界音频均不发请求', () async {
+    await expectLater(
+      recognizer.recognize(settings.withEnabled(false), ['开会'], now),
+      failure,
+    );
+    for (final key in ['', 'invalid key', 'invalid\nkey']) {
+      final invalid = AiSettings.forTesting(
+        apiKey: key,
+        enabled: true,
+        port: server.port,
+      );
+      await expectLater(recognizer.recognize(invalid, ['开会'], now), failure);
+      await expectLater(
+        recognizer.recognizeAudio(invalid, [], wav, now),
+        failure,
       );
     }
+    for (final length in [0, 44, 44 + 30 * 32000 + 1]) {
+      await expectLater(
+        recognizer.recognizeAudio(settings, [], Uint8List(length), now),
+        failure,
+      );
+    }
+    expect(
+      (await recognizer.recognize(settings, ['  '], now)).question,
+      isNotEmpty,
+    );
+    expect(requests, 0);
   });
 
-  test('语音不跟随重定向，不自动重传，中途取消不会返回结果', () async {
-    handle = (req, _) async {
-      req.response.statusCode = 307;
-      req.response.headers.set(
-        HttpHeaders.locationHeader,
-        '${settings.baseUrl}/redirect',
+  test('非流式响应允许跨字节分块，忽略推理内容', () async {
+    handle = (response) async {
+      final raw = jsonEncode(
+        responseWith([
+          {
+            'type': 'reasoning',
+            'summary': [
+              {'type': 'summary_text', 'text': jsonEncode(filled(milk))},
+            ],
+          },
+          message(jsonEncode(filled(meeting))),
+        ]),
       );
+      final bytes = utf8.encode(raw);
+      final cut = utf8.encode(raw.substring(0, raw.indexOf('开'))).length + 1;
+      response.add(bytes.sublist(0, cut));
+      await response.flush();
+      response.add(bytes.sublist(cut));
     };
-    await expectLater(
-      recognizer.recognizeAudio(settings, [], wav, now),
-      throwsA(isA<RecognitionException>()),
-    );
-    expect(requests, 1);
-    final started = Completer<void>();
-    final finish = Completer<void>();
-    handle = (req, _) async {
-      started.complete();
-      await finish.future;
-    };
-    final pending = expectLater(
-      recognizer.recognizeAudio(settings, [], wav, now),
-      throwsA(isA<RecognitionException>()),
-    );
-    await started.future;
-    recognizer.cancel();
-    finish.complete();
-    await pending;
-    expect(requests, 2);
-  });
-
-  String delta(Map<String, Object?> fields, {int index = 0, String? finish}) {
-    final chunk = {
-      'choices': [
-        {'index': index, 'delta': fields, 'finish_reason': finish},
-      ],
-    };
-    return 'data: ${jsonEncode(chunk)}\n\n';
-  }
-
-  const done = 'data: [DONE]\n\n';
-  final stop = delta({}, finish: 'stop');
-
-  Future<Recognition> streamed(
-    List<String> inputs,
-    String events, {
-    bool split = false,
-  }) {
-    handle = (request, body) async {
-      final messages = jsonDecode(body)['messages'] as List;
-      expect(jsonDecode(messages.last['content'] as String), inputs);
-      final response = request.response;
-      response.headers.contentType = ContentType(
-        'text',
-        'event-stream',
-        charset: 'utf-8',
-      );
-      final bytes = utf8.encode(events);
-      if (split) {
-        // Split the SSE prefix, then split the UTF-8 bytes of 开.
-        final cut =
-            utf8.encode(events.substring(0, events.indexOf('开'))).length + 1;
-        response.add(bytes.sublist(0, 2));
-        await response.flush();
-        response.add(bytes.sublist(2, cut));
-        await response.flush();
-        response.add(bytes.sublist(cut));
-      } else {
-        response.add(bytes);
-      }
-    };
-    return recognizer.recognize(settings, inputs, now);
-  }
-
-  test('中转返回分块 SSE 时拼接中文正文，忽略思考内容和用量', () async {
-    final json = jsonEncode(meeting);
-    final cut = json.indexOf('开') + 1;
-    final events = [
-      delta({'role': 'assistant', 'content': ''}),
-      ': keep-alive\n\n',
-      delta({'reasoning_content': '这段不应写入正文', 'content': null}),
-      delta({'content': json.substring(0, cut)}),
-      delta({'content': json.substring(cut)}),
-      stop,
-      'data: {"choices":[],"usage":{"total_tokens":100}}\n\n',
-      done,
-    ].join().replaceAll('\n', '\r\n');
-    final item = await streamed(['明天下午三点提醒我开会，记得带电脑。'], events, split: true);
+    final item = await recognizer.recognize(settings, ['明天15:00开会，带电脑'], now);
     expect(item.title, '开会');
     expect(item.body, '带电脑');
     expect(item.reminder, DateTime(2027, 1, 1, 15));
-    expect(item.question, isNull);
     expect(requests, 1);
   });
 
-  test('SSE 允许仅以 DONE 或 stop 结束，追问补充后保留原事项和日期', () async {
-    const first = '明天提醒我给客户打电话。';
-    final question = delta({'content': '{"action":"ask","missing":"time"}'});
-    final ask = await streamed([first], question + done);
-    expect(ask.question, isNotEmpty);
-    expect(ask.reminder, isNull);
-
-    final reply = {...meeting, 'title': '给客户打电话', 'body': '', 'time': '14:30'};
-    final item = await streamed([
-      first,
-      '下午两点半。',
-    ], delta({'content': jsonEncode(reply)}) + stop);
-    expect(item.question, isNull);
-    expect(item.title, '给客户打电话');
-    expect(item.reminder, DateTime(2027, 1, 1, 14, 30));
-    expect(requests, 2);
-  });
-
-  test('SSE 缺结束标志、异常终止或正文不完整时拒绝保存', () async {
-    final valid = delta({'content': jsonEncode(milk)});
-    for (final stream in [
-      valid,
-      valid + delta({}, finish: 'length') + done,
-      delta({'content': '{"action":'}) + stop + done,
-      delta({'reasoning_content': jsonEncode(milk)}) + stop + done,
+  test('拒绝非新建操作、字段不完整、类型异常、批量或过大的结果', () async {
+    for (final reply in <Object>[
+      filled({'action': 'delete'}),
+      filled({'action': 'unsupported'}),
+      filled({'action': 'ask', 'missing': 'unknown'}),
+      [filled(meeting), filled(milk)],
+      milk,
+      filled({...milk, 'title': 1}),
+      filled({...milk, 'missing': 'time'}),
+      filled({...milk, 'need_clarification': true}),
+      filled({...milk, 'title': '超长内容' * 30000}),
     ]) {
-      await expectLater(
-        streamed(['买牛奶'], stream),
-        throwsA(isA<RecognitionException>()),
-      );
+      handle = (response) async {
+        response.write(jsonEncode(responseWith([message(jsonEncode(reply))])));
+      };
+      await expectLater(recognizer.recognize(settings, ['买牛奶'], now), failure);
     }
   });
 
-  test('SSE 不混合多个候选，出现错误事件或无效数据时拒绝保存', () async {
-    final valid = delta({'content': jsonEncode(milk)});
-    for (final stream in [
-      delta({'content': jsonEncode(milk)}, index: 1) + stop + done,
-      valid + delta({'content': ''}, index: 1) + stop + done,
-      '${valid}data: {"error":{"message":"服务异常"}}\n\n$stop$done',
-      '${valid}data: invalid\n\n$stop$done',
-    ]) {
+  test('拒绝未完成、拒答、工具调用、多个回答和不完整的 JSON', () async {
+    final valid = message(jsonEncode(filled(milk)));
+    final completed = responseWith([valid]);
+    final replies = [
+      {...completed, 'status': 'incomplete'},
+      {...completed, 'status': 'failed'},
+      {
+        ...completed,
+        'incomplete_details': {'reason': 'max_output_tokens'},
+      },
+      {
+        ...completed,
+        'error': {'message': settings.apiKey},
+      },
+      responseWith([]),
+      responseWith([
+        {'type': 'reasoning'},
+      ]),
+      responseWith([
+        {'type': 'function_call'},
+        valid,
+      ]),
+      responseWith([valid, valid]),
+      responseWith([
+        {...valid, 'role': 'user'},
+      ]),
+      responseWith([
+        {...valid, 'status': 'incomplete'},
+      ]),
+      responseWith([
+        {
+          ...valid,
+          'content': [
+            {'type': 'refusal', 'refusal': '拒绝'},
+          ],
+        },
+      ]),
+      responseWith([
+        {
+          ...valid,
+          'content': [...valid['content'] as List, ...valid['content'] as List],
+        },
+      ]),
+      responseWith([message('{"action":')]),
+    ];
+    for (final reply in replies) {
+      handle = (response) async => response.write(jsonEncode(reply));
+      await expectLater(recognizer.recognize(settings, ['买牛奶'], now), failure);
+    }
+    expect(requests, replies.length);
+  });
+
+  test('不再解析旧聊天、语音及事件流格式，也不降级重试', () async {
+    final text = jsonEncode(filled(milk));
+    final cases = [
+      jsonEncode({
+        'choices': [
+          {
+            'message': {'content': text},
+            'finish_reason': 'stop',
+          },
+        ],
+      }),
+      jsonEncode({
+        'candidates': [
+          {
+            'content': {
+              'parts': [
+                {'text': text},
+              ],
+            },
+            'finishReason': 'STOP',
+          },
+        ],
+      }),
+      'data: ${jsonEncode(responseWith([message(text)]))}\n\ndata: [DONE]\n\n',
+    ];
+    for (final raw in cases) {
+      handle = (response) async {
+        if (raw.startsWith('data:')) {
+          response.headers.contentType = ContentType('text', 'event-stream');
+        }
+        response.add(utf8.encode(raw));
+      };
+      await expectLater(recognizer.recognize(settings, ['买牛奶'], now), failure);
       await expectLater(
-        streamed(['买牛奶'], stream),
-        throwsA(isA<RecognitionException>()),
+        recognizer.recognizeAudio(settings, [], wav, now),
+        failure,
       );
     }
+    expect(requests, cases.length * 2);
   });
+
+  for (final voice in [false, true]) {
+    final label = voice ? '语音' : '文字';
+    Future<Recognition> send() => voice
+        ? recognizer.recognizeAudio(settings, [], wav, now)
+        : recognizer.recognize(settings, ['买牛奶'], now);
+
+    test('$label 不跟随重定向，不重发失败请求，错误信息不泄露密钥和响应', () async {
+      for (final status in [303, 307, 400, 401, 403, 429, 500]) {
+        handle = (response) async {
+          response.statusCode = status;
+          response.headers.set(
+            HttpHeaders.locationHeader,
+            '${settings.baseUrl}/redirect',
+          );
+          response.write('response_format is not supported ${settings.apiKey}');
+        };
+        final count = requests;
+        await expectLater(
+          send(),
+          throwsA(
+            isA<RecognitionException>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                isNot(contains(settings.apiKey)),
+                isNot(contains('response_format')),
+              ),
+            ),
+          ),
+        );
+        expect(requests, count + 1, reason: 'HTTP $status');
+      }
+    });
+
+    test('$label 取消后不返回迟到结果，下一次识别不受影响', () async {
+      final connected = Completer<void>();
+      final release = Completer<void>();
+      handle = (_) async {
+        connected.complete();
+        await release.future;
+      };
+      final cancelled = expectLater(send(), failure);
+      await connected.future;
+      recognizer.cancel();
+      release.complete();
+      final note = await recognize(['买牛奶'], milk);
+      await cancelled;
+      expect(note.title, '买牛奶');
+      expect(requests, 2);
+    });
+  }
 }
