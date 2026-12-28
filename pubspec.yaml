@@ -1,7 +1,7 @@
 name: shike
 description: ONE提醒 1.2.3 · AI 语音提醒
 publish_to: 'none'
-version: 1.2.3+8
+version: 1.2.3+23
 
 environment:
   sdk: ^3.14.4

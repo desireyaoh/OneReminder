@@ -37,7 +37,7 @@ class _Host {
       case 'trayReady':
         return true;
       case 'version':
-        return '1.2.3+8';
+        return '1.2.3+23';
       default:
         return null;
     }

@@ -26,10 +26,17 @@ function Get-ShikeRuntimeDirectory {
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $manifest = Get-Content -LiteralPath 'pubspec.yaml' -Encoding UTF8 -Raw
-    if ($manifest -notmatch '(?m)^version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?)(?:\+\d+)?[ \t]*\r?$') {
+    if ($manifest -notmatch '(?m)^version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+(?:-[\w.-]+)?)(?:\+(\d+))?[ \t]*\r?$') {
         throw '无法读取 pubspec.yaml 中的版本号。'
     }
     $version = $Matches[1]
+    $buildNumber = $Matches[2]
+    if ($version -match '^1\.([0-9])\.([0-9])(?:-|$)') {
+        $expected = 10 * [int]$Matches[1] + [int]$Matches[2]
+        if ($buildNumber -ne "$expected") {
+            throw "请将 pubspec.yaml 中的版本号改为 $version+$expected。"
+        }
+    }
     $readme = Get-Content -LiteralPath 'README.md' -Encoding UTF8 -Raw
     if ($readme -notmatch '(?ms)^## 使用\s+(.+?)(?=^## )') {
         throw 'README.md 缺少使用说明。'
